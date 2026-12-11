@@ -1,0 +1,12 @@
+{
+  "name": "village-simulation",
+  "version": "1.0.0",
+  "description": "Persistent village simulation: villagers, pets, monsters, day/night. Browsers watch via WebSocket + SVG.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

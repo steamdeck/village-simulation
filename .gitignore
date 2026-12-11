@@ -1,0 +1,9 @@
+node_modules/
+.env
+state.json
+memory.json
+evolution.json
+backups/
+.evolve.lock
+.smoke-state.json
+or-models.tmp.json

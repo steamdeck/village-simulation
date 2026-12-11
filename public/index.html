@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Village Simulation</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #101418; color: #e8e8e8; }
+  header { padding: 10px 14px; display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: baseline;
+           background: #171d24; border-bottom: 1px solid #2a3340; }
+  header h1 { font-size: 18px; margin: 0; }
+  #hud { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; }
+  #hud b { color: #ffd97a; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 10px; padding: 10px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  #mapwrap { background: #0b0e12; border: 1px solid #2a3340; border-radius: 8px; overflow: hidden; }
+  svg { display: block; width: 100%; height: auto; }
+  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .panel { background: #171d24; border: 1px solid #2a3340; border-radius: 8px; padding: 8px 10px; }
+  .panel h2 { font-size: 14px; margin: 0 0 6px; text-transform: uppercase; letter-spacing: .06em; color: #9fb3c8; }
+  #people { max-height: 300px; overflow-y: auto; font-size: 13px; }
+  #people div { padding: 3px 4px; border-radius: 4px; cursor: pointer; }
+  #people div:hover, #people div.sel { background: #26313e; }
+  #people .w { color: #ffd97a; }
+  #people .trait { color: #9fb3c8; font-style: italic; }
+  #brain { font-size: 13px; padding: 6px 8px; border-radius: 6px; background: #1d2530; border: 1px solid #2a3340; }
+  #brain.off { color: #8a9aad; }
+  #brain.on { color: #c8e6c9; border-color: #3d5a43; }
+  #evo { padding: 6px 8px; border-radius: 6px; background: #1d2530; border: 1px solid #2a3340; }
+  #evo.off { color: #8a9aad; }
+  #evo.on { color: #d6c8e6; border-color: #4a3d5a; }
+  #log { max-height: 420px; overflow-y: auto; font-size: 13px; }
+  #log div { padding: 2px 0; border-bottom: 1px dotted #2a3340; }
+  #log .ts { color: #8a9aad; }
+  #status { font-size: 12px; color: #8a9aad; }
+  .dot { cursor: default; }
+  @media (prefers-reduced-motion: reduce) { .flicker { animation: none !important; } }
+  .flicker { animation: fl .8s ease-in-out infinite alternate; }
+  @keyframes fl { from { opacity: .75; } to { opacity: 1; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🏕️ Village Simulation</h1>
+  <div id="hud">connecting…</div>
+</header>
+<main>
+  <div id="mapwrap"><svg id="map" viewBox="0 0 800 500" role="img" aria-label="Village map"></svg></div>
+  <aside>
+    <div class="panel"><h2>Village Spirit 🧠</h2><div id="brain">…</div></div>
+    <div class="panel"><h2>Evolution 🧬</h2><div id="evo" style="font-size:13px">…</div></div>
+    <div class="panel"><h2>People</h2><div id="people"></div></div>
+    <div class="panel"><h2>Log</h2><div id="log"></div><div id="status"></div></div>
+  </aside>
+</main>
+<script>
+'use strict';
+const NS = 'http://www.w3.org/2000/svg';
+const map = document.getElementById('map');
+const hud = document.getElementById('hud');
+const peopleEl = document.getElementById('people');
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+let selId = null;
+const seenLogs = new Set();
+
+const el = (tag, attrs, parent) => {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) attrs[k] != null && e.setAttribute(k, attrs[k]);
+  if (attrs && attrs.title) { const t = document.createElementNS(NS, 'title'); t.textContent = attrs.title; e.appendChild(t); }
+  parent && parent.appendChild(e);
+  return e;
+};
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function nightAlpha(tod) { // 0 by day, ramps 0.55->0.65, fades 0.95->1.0
+  if (tod < 0.55) return 0;
+  if (tod < 0.65) return (tod - 0.55) / 0.1 * 0.55;
+  if (tod < 0.95) return 0.55;
+  return (1 - tod) / 0.05 * 0.55;
+}
+
+function draw(s) {
+  while (map.firstChild) map.removeChild(map.firstChild);
+  const tod = (s.t % 3000) / 3000;
+  el('rect', { x: 0, y: 0, width: 800, height: 500, fill: '#1d3320' }, map); // grass
+
+  // huts spiral around the fire
+  for (const h of s.hutPos) {
+    el('rect', { x: h.x - 11, y: h.y - 9, width: 22, height: 18, rx: 2, fill: '#8a6b45', stroke: '#5d472c' }, map);
+    el('polygon', { points: `${h.x-13},${h.y-9} ${h.x},${h.y-20} ${h.x+13},${h.y-9}`, fill: '#6e3f2a' }, map);
+  }
+  // campfire
+  el('circle', { cx: 400, cy: 250, r: 8, fill: '#3a2c1c' }, map);
+  el('circle', { cx: 400, cy: 250, r: 5, fill: '#ff9a3c', class: 'flicker' }, map);
+  el('circle', { cx: 400, cy: 250, r: 2.5, fill: '#ffe08a', class: 'flicker' }, map);
+
+  for (const t of s.trees) {
+    if (t.charges <= 0) continue;
+    el('circle', { cx: t.x, cy: t.y, r: 7, fill: '#2e7d32', class: 'dot', title: `tree (${t.charges} wood left)` }, map);
+  }
+  for (const r of s.rocks) {
+    if (r.charges <= 0) continue;
+    el('rect', { x: r.x - 6, y: r.y - 6, width: 12, height: 12, rx: 3, fill: '#8d8d8d', class: 'dot', title: `rock (${r.charges} stone left)` }, map);
+  }
+  for (const a of s.wild)
+    el('circle', { cx: a.x, cy: a.y, r: 4, fill: '#a1887f', class: 'dot', title: `wild ${a.kind}` }, map);
+  for (const p of s.petList) {
+    el('circle', { cx: p.x, cy: p.y, r: 4.5, fill: '#ffca28', class: 'dot', title: `${p.name} (pet ${p.kind})` }, map);
+    const tx = el('text', { x: p.x, y: p.y - 7, 'font-size': 9, fill: '#ffca28', 'text-anchor': 'middle' }, map);
+    tx.textContent = p.name;
+  }
+  for (const m of s.monsterList)
+    el('rect', { x: m.x - 5, y: m.y - 5, width: 10, height: 10, fill: '#e040fb',
+      transform: `rotate(45 ${m.x} ${m.y})`, class: 'dot', title: `${m.kind} (hp ${m.hp})` }, map);
+
+  for (const v of s.villagers) {
+    if (v.weapon) el('circle', { cx: v.x, cy: v.y, r: 8.5, fill: 'none', stroke: '#ffd97a', 'stroke-width': 1.5 }, map);
+    if (selId === v.id) el('circle', { cx: v.x, cy: v.y, r: 11, fill: 'none', stroke: '#fff', 'stroke-width': 1.5, 'stroke-dasharray': '3,2' }, map);
+    const g = el('g', { class: 'dot', title: `${v.name}${v.trait ? ' — ' + v.trait : ''} — ${v.task} (hp ${v.hp}${v.weapon ? ', ' + v.weapon : ''})` }, map);
+    el('circle', { cx: v.x, cy: v.y, r: 5, fill: v.baby ? '#b3e5fc' : '#4fc3f7' }, g);
+    if (v.carry) el('rect', { x: v.x + 4, y: v.y - 9, width: 5, height: 5, fill: '#ffca28' }, map);
+    const tx = el('text', { x: v.x, y: v.y + 15, 'font-size': 9, fill: '#dcebf7', 'text-anchor': 'middle' }, map);
+    tx.textContent = v.name;
+  }
+
+  // night overlay + fire glow
+  const a = nightAlpha(tod);
+  if (a > 0) {
+    el('rect', { x: 0, y: 0, width: 800, height: 500, fill: '#060a18', opacity: a.toFixed(2) }, map);
+    el('circle', { cx: 400, cy: 250, r: 70, fill: '#ff9a3c', opacity: (a * 0.35).toFixed(2), class: 'flicker' }, map);
+  }
+}
+
+function renderHUD(s) {
+  hud.innerHTML =
+    `<span>Day <b>${s.day}</b> ${esc(s.clock)}</span><span>${s.night ? '🌙 night' : '☀️ day'}</span>` +
+    `<span>👥 <b>${s.pop}</b>/${s.cap}</span><span>🪵 <b>${s.wood}</b></span>` +
+    `<span>🪨 <b>${s.stone}</b></span><span>🍖 <b>${s.food}</b></span>` +
+    `<span>🔱 spare: <b>${s.spare.spear + s.spare.stones + s.spare.torch}</b></span>` +
+    `<span>🐾 pets <b>${s.pets}</b></span><span>⚔️ kills <b>${s.stats.kills}</b></span>` +
+    `<span>👶 births <b>${s.stats.births}</b></span><span>💀 deaths <b>${s.stats.deaths}</b></span>`;
+  renderBrain(s.brain);
+}
+
+function renderBrain(b) {
+  const bEl = document.getElementById('brain');
+  const evoEl = document.getElementById('evo');
+  if (!b) {
+    bEl.className = 'off'; bEl.textContent = '💤 No AI key — the village runs on coded instincts.';
+    if (evoEl) { evoEl.className = 'off'; evoEl.textContent = 'Evolution offline (no AI key).'; }
+    return;
+  }
+  bEl.className = b.ok === false ? 'off' : 'on';
+  const w = b.weights ? `wood ${b.weights.wood} · stone ${b.weights.stone} · hunt ${b.weights.hunt} · tame ${b.weights.tame} · craft ${b.weights.craft} · build ${b.weights.build}` : 'thinking…';
+  let extra = '';
+  if (b.orders) extra += `<br><span style="color:#8a9aad">🛡️ engage ${b.orders.engageRange}px · unarmed ${b.orders.unarmed}</span>`;
+  if (b.eco) extra += `<br><span style="color:#8a9aad">🌿 regrow ×${b.eco.treeMul}🌲 ×${b.eco.rockMul}🪨 ×${b.eco.wildMul}🦌</span>`;
+  bEl.innerHTML = `🧠 <b>${esc(b.model || 'brain')}</b> ${b.ok === false ? '(last call failed, rules hold)' : ''}<br>` +
+    (b.note ? `“${esc(b.note)}”<br>` : '') +
+    `<span style="color:#8a9aad">${esc(w)}${b.day ? ' · day ' + b.day : ''}</span>${extra}`;
+  if (evoEl && b.evo) renderEvo(evoEl, b.evo);
+}
+
+function renderEvo(evoEl, evo) {
+  evoEl.className = evo.running ? 'on' : (evo.consecutiveFailures >= 3 ? 'off' : 'on');
+  const last = evo.history.length ? evo.history[evo.history.length - 1] : null;
+  let html = `🧬 <b>Evolution #${evo.history.length}</b> ` +
+    (evo.running ? 'evolving… (testing a patch)' : `next attempt in ~${Math.max(1, Math.round(evo.cooldownMs / 3600000))}h`) +
+    (evo.consecutiveFailures ? `<br><span style="color:#e08a8a">⚠ ${evo.consecutiveFailures} consecutive failures</span>` : '');
+  if (last) html += `<br><span style="color:#8a9aad">last: #${last.id} “${esc(last.title)}” — ${esc(last.status)}${last.detail ? ' (' + esc(last.detail) + ')' : ''}</span>`;
+  const applied = evo.history.filter(h => h.status === 'applied').slice(-3).reverse();
+  if (applied.length) html += `<br><span style="color:#8a9aad">applied: ${applied.map(h => '#' + h.id + ' ' + esc(h.title)).join(' · ')}</span>`;
+  evoEl.innerHTML = html;
+}
+function renderPeople(s) {
+  peopleEl.innerHTML = '';
+  const list = [...s.villagers].sort((a, b) => a.name.localeCompare(b.name));
+  for (const v of list) {
+    const d = document.createElement('div');
+    if (v.id === selId) d.className = 'sel';
+    d.innerHTML = `<b>${esc(v.name)}</b> ${v.baby ? '(baby)' : 'age ' + v.age} · hp ${v.hp}` +
+      (v.weapon ? ` · <span class="w">${esc(v.weapon)}</span>` : '') +
+      (v.trait ? ` · <span class="trait">${esc(v.trait)}</span>` : '') + `<br>↳ ${esc(v.task)}`;
+    d.onclick = () => { selId = selId === v.id ? null : v.id; renderPeople(lastSnap); draw(lastSnap); };
+    peopleEl.appendChild(d);
+  }
+}
+
+function addLog(e) {
+  const key = e.t + '|' + e.msg;
+  if (seenLogs.has(key)) return;
+  seenLogs.add(key);
+  const d = document.createElement('div');
+  d.innerHTML = `<span class="ts">Day ${e.day} ${esc(e.clock)}</span> — ${esc(e.msg)}`;
+  logEl.prepend(d);
+  while (logEl.children.length > 200) logEl.removeChild(logEl.lastChild);
+}
+
+let lastSnap = null;
+function onSnap(s) { lastSnap = s; draw(s); renderHUD(s); renderPeople(s); }
+
+let ws = null;
+function connect() {
+  statusEl.textContent = 'connecting…';
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => { statusEl.textContent = 'live ●'; };
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'init') { logEl.innerHTML = ''; m.logs.forEach(addLog); onSnap(m.snap); }
+    else if (m.type === 'tick') { (m.newLogs || []).forEach(addLog); onSnap(m.snap); }
+  };
+  ws.onclose = () => { statusEl.textContent = 'reconnecting…'; setTimeout(connect, 2000); };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+}
+connect();
+</script>
+</body>
+</html>

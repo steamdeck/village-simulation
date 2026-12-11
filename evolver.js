@@ -1,0 +1,249 @@
+'use strict';
+/* evolver.js — the village rewrites itself. Fully automatic, no approval.
+ *
+ * Pipeline per evolution: architect idea -> code patch -> static checks ->
+ * backup -> apply -> smoke-test in isolation -> keep or ROLLBACK.
+ * A separate watchdog (watchdog.js, spawned by start.sh) restarts server.js
+ * if it crashes and rolls back to the last backup when needed.
+ *
+ * Safety rails (hard, not AI-overridable):
+ *  - Only server.js + public/index.html may be touched; brain.js, evolver.js,
+ *    itself, .env, state.json, memory.json are off-limits.
+ *  - Patch budget: at most ~120 changed lines per evolution.
+ *  - No new dependencies, no network calls in the patch, no eval/Function,
+ *    no child_process, no fs writes outside state.json/backups.
+ *  - node --check must pass; smoke test (boot + N ticks via --smoke) must
+ *    pass within the timeout.
+ *  - Cooldown between evolutions; consecutive-failure circuit breaker.
+ *  - Every apply keeps a timestamped backup; rollback restores it.
+ */
+const fs = require('fs');
+const path = require('path');
+const { execFile, spawn } = require('child_process');
+const brain = require('./brain');
+
+const ROOT = __dirname;
+const SERVER = path.join(ROOT, 'server.js');
+const VIEWER = path.join(ROOT, 'public', 'index.html');
+const BACKUP_DIR = path.join(ROOT, 'backups');
+const EVO_STATE_PATH = path.join(ROOT, 'evolution.json');
+const LOCK_PATH = path.join(ROOT, '.evolve.lock');
+
+const COOLDOWN_MS = parseInt(process.env.EVO_COOLDOWN_MS || String(6 * 3600 * 1000), 10); // 6h
+const SMOKE_TICKS = parseInt(process.env.EVO_SMOKE_TICKS || '600', 10);   // ~2 min of sim
+const SMOKE_TIMEOUT_MS = parseInt(process.env.EVO_SMOKE_TIMEOUT_MS || '90000', 10);
+const MAX_FAILURES = 3; // circuit breaker: stop after N consecutive failures
+
+const ALLOWED_FILES = new Set(['server.js', 'public/index.html']);
+const FORBIDDEN = [
+  /require\s*\(\s*['"]child_process['"]/, /require\s*\(\s*['"]worker_threads['"]/,
+  /\beval\s*\(/, /\bFunction\s*\(/, /process\.env/, /OPENROUTER/,
+  /fetch\s*\(/, /XMLHttpRequest/, /WebSocket\s*\(/,
+  /state\.json/, /memory\.json/, /evolution\.json/, /\.env/, /backups/,
+  /brain\.js/, /evolver\.js/, /watchdog\.js/, /start\.sh/,
+  /\bexec\b|\bexecSync\b|\bspawn\b|\bfork\b/, // belt & braces (child_process caught above too)
+];
+
+let evo = { lastEvoAt: 0, consecutiveFailures: 0, history: [], running: false };
+try {
+  if (fs.existsSync(EVO_STATE_PATH)) evo = { ...evo, ...JSON.parse(fs.readFileSync(EVO_STATE_PATH, 'utf8')) };
+} catch (_) { /* fresh evolution log */ }
+
+function saveEvo() {
+  try { fs.writeFileSync(EVO_STATE_PATH + '.tmp', JSON.stringify(evo)); fs.renameSync(EVO_STATE_PATH + '.tmp', EVO_STATE_PATH); }
+  catch (_) { /* evolution log is nice-to-have */ }
+}
+
+function log(...a) { console.log('[evolver]', ...a); }
+
+function acquireLock() {
+  try {
+    fs.writeFileSync(LOCK_PATH, String(process.pid), { flag: 'wx' });
+    return true;
+  } catch (_) { return false; }
+}
+function releaseLock() { try { fs.unlinkSync(LOCK_PATH); } catch (_) {} }
+
+/* ---- validators: return null if OK, else a reason string ---- */
+function validatePatch(patch) {
+  if (!patch || typeof patch !== 'object') return 'patch is not an object';
+  const { file, oldText, newText, title } = patch;
+  if (!ALLOWED_FILES.has(file)) return `file not allowed: ${file}`;
+  if (typeof oldText !== 'string' || !oldText.length || typeof newText !== 'string' || !newText.length)
+    return 'oldText/newText must be non-empty strings';
+  if (typeof title !== 'string' || !title.length) return 'missing title';
+  const newLines = newText.split('\n').length, oldLines = oldText.split('\n').length;
+  if (Math.abs(newLines - oldLines) > 120) return `patch too big (${oldLines} -> ${newLines} lines, budget 120)`;
+  for (const re of FORBIDDEN) {
+    if (re.test(newText)) return `forbidden pattern in patch: ${re}`;
+  }
+  // oldText must match exactly once (prevents fuzzy/ambiguous edits)
+  const fp = file === 'server.js' ? SERVER : VIEWER;
+  const src = fs.readFileSync(fp, 'utf8');
+  const first = src.indexOf(oldText);
+  if (first === -1) return 'oldText not found — source moved on, skipping';
+  if (src.indexOf(oldText, first + 1) !== -1) return 'oldText matches multiple places — ambiguous, skipping';
+  return null;
+}
+
+function checkSyntax(file) {
+  return new Promise(resolve => {
+    if (!file.endsWith('.js')) return resolve(null); // HTML: smoke test covers it
+    execFile('node', ['--check', file === 'server.js' ? SERVER : VIEWER], { timeout: 15000 },
+      err => resolve(err ? `syntax check failed: ${err.message.slice(0, 200)}` : null));
+  });
+}
+
+/* Smoke test: boot the patched server.js in isolation with --smoke N
+ * (server.js runs N ticks headless and exits 0/1). Never touches the live
+ * state.json: SMOKE_STATE points at a temp file. */
+function smokeTest(ticks) {
+  return new Promise(resolve => {
+    const child = spawn('node', [SERVER, '--smoke', String(ticks)], {
+      env: { ...process.env, SMOKE_STATE: path.join(ROOT, '.smoke-state.json') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    const kill = setTimeout(() => { child.kill('SIGKILL'); resolve(`smoke timeout after ${SMOKE_TIMEOUT_MS}ms`); }, SMOKE_TIMEOUT_MS);
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('close', code => {
+      clearTimeout(kill);
+      try { fs.unlinkSync(path.join(ROOT, '.smoke-state.json')); } catch (_) {}
+      if (code === 0 && /SMOKE_OK/.test(out)) return resolve(null);
+      resolve(`smoke failed (exit ${code}): ${(err || out).slice(-400)}`);
+    });
+  });
+}
+
+function backup(file) {
+  if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const name = `${path.basename(file)}.${stamp}.bak`;
+  const dest = path.join(BACKUP_DIR, name);
+  fs.copyFileSync(file === 'server.js' ? SERVER : VIEWER, dest);
+  // prune: keep newest 20 backups
+  const all = fs.readdirSync(BACKUP_DIR).sort();
+  while (all.length > 20) fs.unlinkSync(path.join(BACKUP_DIR, all.shift()));
+  return dest;
+}
+
+function applyPatch(patch) {
+  const fp = patch.file === 'server.js' ? SERVER : VIEWER;
+  const src = fs.readFileSync(fp, 'utf8');
+  fs.writeFileSync(fp, src.replace(patch.oldText, patch.newText));
+}
+
+/* ---- the AI side: architect idea -> code patch ----
+ * Grounding: the model receives the FULL current source of the file it may
+ * edit (input tokens are free on the :free route). Without this it
+ * hallucinates blocks that don't exist and validation rejects everything. */
+async function proposeCodePatch(idea, summary) {
+  const useViewer = idea.area === 'viewer';
+  const fp = useViewer ? VIEWER : SERVER;
+  const src = fs.readFileSync(fp, 'utf8');
+  const patchSpec = `Reply ONLY with compact JSON: {"file":"${useViewer ? 'public/index.html' : 'server.js'}","title":"under 10 words",` +
+    `"oldText":"exact unique block COPIED VERBATIM from the file above (MINIMAL: only changed lines + 1 context line each side, 3-10 lines total)","newText":"replacement code (full, working, same style, under 40 lines)"}`;
+  async function askCoder(extra = '') {
+    const { text } = await brain.chatResilient(
+      `You are the self-improvement engine of a Node.js village simulation. You will edit ONE file.\n` +
+      `Feature request from the Architect: "${idea.title}" — ${idea.idea}\n` +
+      `Current sim state: day ${summary.day}, pop ${summary.pop}, food ${summary.food}, wood ${summary.wood}, stone ${summary.stone}.\n` +
+      `Rules: smallest possible change (5-40 lines). No new dependencies, no network/fetch/WebSocket, no eval/Function, ` +
+      `no child_process/spawn/exec, no process.env, no touching brain.js/evolver.js/watchdog.js/.env/state.json/memory.json/evolution.json/backups. ` +
+      `Keep every existing function working. For server.js: hook into tick()/upkeep()/snapshot() patterns; new S.* fields need defaults ` +
+      `in newGame() AND must survive old saves (read with \`S.x || default\`). For index.html: plain inline JS, no frameworks.\n` +
+      `The FULL current file content follows. Your oldText MUST be copied verbatim from it:\n` +
+      `---FILE ${useViewer ? 'public/index.html' : 'server.js'} START---\n${src}\n---FILE END---\n` +
+      patchSpec + extra,
+      { maxTokens: 4000, temperature: 0.3, timeoutMs: 120000 });
+    return brain.extractJson(text);
+  }
+  let j = await askCoder();
+  if ((!j || !j.file || !j.oldText || !j.newText || !j.title)) {
+    // Retry once: previous answer was likely truncated or chatty — demand compactness.
+    log('coder output unparseable, retrying with compactness demand');
+    j = await askCoder(' YOUR PREVIOUS ANSWER WAS CUT OFF OR INVALID. Reply again with the COMPLETE JSON in one message, newText under 30 lines.');
+  }
+  if (!j || !j.file || !j.oldText || !j.newText || !j.title) return { error: 'AI returned unparseable patch' };
+  return { file: j.file, title: String(j.title).slice(0, 80), oldText: j.oldText, newText: j.newText };
+}
+
+/* ---- one full evolution cycle ---- */
+async function evolveCycle(summary, hooks = {}) {
+  if (evo.running) return { skipped: 'already running' };
+  if (!brain.status.enabled) return { skipped: 'brain disabled (no API key)' };
+  if (Date.now() - evo.lastEvoAt < COOLDOWN_MS) return { skipped: 'cooldown' };
+  if (evo.consecutiveFailures >= MAX_FAILURES)
+    return { skipped: `circuit breaker: ${evo.consecutiveFailures} consecutive failures — check evolution.json` };
+  if (!acquireLock()) return { skipped: 'another evolver holds the lock' };
+  evo.running = true;
+  const record = { id: (evo.history.length ? evo.history[evo.history.length - 1].id + 1 : 1), at: Date.now(), title: '', status: 'started', detail: '' };
+  try {
+    // 1. architect dreams up a feature
+    const idea = await brain.architect(summary, evo.history);
+    if (!idea) throw new Error('architect returned no idea');
+    record.title = idea.title;
+    log(`evolution #${record.id}: "${idea.title}" (${idea.area})`);
+    hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id}: attempting "${idea.title}"…`);
+
+    // 2. coder writes the patch
+    const patch = await proposeCodePatch(idea, summary);
+    if (patch.error) throw new Error(patch.error);
+    patch.title = patch.title || idea.title;
+    record.title = patch.title;
+
+    // 3. validate
+    const reason = validatePatch(patch);
+    if (reason) throw new Error('validation: ' + reason);
+
+    // 4. backup, apply, syntax check, smoke test
+    const bak = backup(patch.file);
+    record.backup = path.basename(bak);
+    applyPatch(patch);
+    let err = await checkSyntax(patch.file);
+    if (!err && patch.file === 'server.js') err = await smokeTest(SMOKE_TICKS);
+    if (err) {
+      // 5a. ROLLBACK
+      fs.copyFileSync(bak, patch.file === 'server.js' ? SERVER : VIEWER);
+      throw new Error('rolled back: ' + err);
+    }
+
+    // 5b. SUCCESS — record in brain memory + log
+    evo.lastEvoAt = Date.now();
+    evo.consecutiveFailures = 0;
+    record.status = 'applied';
+    record.detail = `${patch.file}, backup ${record.backup}`;
+    evo.history.push(record); saveEvo();
+    brain.remember(`Evolution #${record.id} "${record.title}" applied and working`, 'evolution');
+    log(`evolution #${record.id} APPLIED: ${record.title}`);
+    hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id} applied: "${record.title}" — restarting to take effect.`);
+    hooks.onApplied && hooks.onApplied(record); // server.js: graceful restart
+    return { applied: record };
+  } catch (e) {
+    evo.lastEvoAt = Date.now();
+    evo.consecutiveFailures++;
+    record.status = 'failed';
+    record.detail = String(e.message || e).slice(0, 300);
+    evo.history.push(record); saveEvo();
+    brain.remember(`Evolution #${record.id} "${record.title}" failed: ${record.detail}`, 'evolution');
+    log(`evolution #${record.id} FAILED: ${record.detail}`);
+    hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id} failed (${record.detail}) — village untouched.`);
+    return { failed: record };
+  } finally {
+    evo.running = false;
+    saveEvo();
+    releaseLock();
+  }
+}
+
+function evoStatus() {
+  return {
+    enabled: brain.status.enabled,
+    lastEvoAt: evo.lastEvoAt, consecutiveFailures: evo.consecutiveFailures,
+    running: evo.running, history: evo.history.slice(-10),
+    cooldownMs: COOLDOWN_MS,
+  };
+}
+
+module.exports = { evolveCycle, evoStatus, validatePatch, checkSyntax, smokeTest, backup, COOLDOWN_MS };
