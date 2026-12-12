@@ -35,7 +35,17 @@ const status = {
   strategyModel: STRATEGY_MODEL, fallbackModel: FALLBACK_MODEL,
   calls: 0, failures: 0, lastError: null,
   currentNote: null, currentWeights: null,
+  quotaPausedUntil: 0, quotaReason: null, // 429 backoff: quiet until this timestamp
 };
+
+function quotaPaused() {
+  if (!status.quotaPausedUntil) return false;
+  if (Date.now() >= status.quotaPausedUntil) {
+    status.quotaPausedUntil = 0; status.quotaReason = null; // reset hit: try again
+    return false;
+  }
+  return true;
+}
 
 /* ---- persistent memory: the brain remembers across restarts ---- */
 const MEMORY_PATH = path.join(__dirname, 'memory.json');
@@ -64,6 +74,8 @@ function lessonText() {
 }
 
 async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, timeoutMs = 25000, trackModel = false } = {}) {
+  if (!API_KEY) return null;
+  if (quotaPaused()) return null; // 429 backoff: don't burn the reset budget
   status.calls++;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -82,6 +94,21 @@ async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, tim
         messages: [{ role: 'user', content: userPrompt }],
       }),
     });
+    if (res.status === 429) { // quota exhausted: parse the reset, go quiet until then
+      let resetMs = Date.now() + 3600000, hint = '';
+      try {
+        const ej = await res.json();
+        hint = ((ej || {}).error || {}).message || '';
+        const headers = (((ej || {}).error || {}).metadata || {}).headers || {};
+        if (headers['X-RateLimit-Reset']) resetMs = Number(headers['X-RateLimit-Reset']) || resetMs;
+        else if (headers['Retry-After']) resetMs = Date.now() + Number(headers['Retry-After']) * 1000;
+      } catch (_) { /* fall back to 1 h */ }
+      status.quotaPausedUntil = Math.min(resetMs, Date.now() + 24 * 3600000); // sanity cap
+      status.quotaReason = String(hint).slice(0, 120) || 'daily free-model limit reached';
+      status.failures++;
+      status.lastError = '429 quota — quiet until reset';
+      return null;
+    }
     const j = await res.json();
     if (j.error) throw new Error((j.error.code ? j.error.code + ' ' : '') + (j.error.message || 'unknown').slice(0, 120));
     const text = (((j.choices || [])[0] || {}).message || {}).content || '';

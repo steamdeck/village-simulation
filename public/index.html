@@ -168,10 +168,18 @@ function renderBrain(b) {
   }
   bEl.className = b.ok === false ? 'off' : 'on';
   const w = b.weights ? `wood ${b.weights.wood} · stone ${b.weights.stone} · hunt ${b.weights.hunt} · tame ${b.weights.tame} · craft ${b.weights.craft} · build ${b.weights.build}` : 'thinking…';
+  let stateLine = '';
+  if (b.quotaPausedUntil && b.quotaPausedUntil > Date.now()) {
+    const mins = Math.max(1, Math.round((b.quotaPausedUntil - Date.now()) / 60000));
+    const when = mins >= 60 ? `~${Math.round(mins / 60)}h` : `~${mins} min`;
+    stateLine = `<br><span style="color:#e0b46a">⏳ Free-model daily limit reached — brain rests, rules hold. Back ${when}. (${esc(b.quotaReason || '')})</span>`;
+  } else if (b.ok === false) {
+    stateLine = `<br><span style="color:#8a9aad">(last call failed, rules hold)</span>`;
+  }
   let extra = '';
   if (b.orders) extra += `<br><span style="color:#8a9aad">🛡️ engage ${b.orders.engageRange}px · unarmed ${b.orders.unarmed}</span>`;
   if (b.eco) extra += `<br><span style="color:#8a9aad">🌿 regrow ×${b.eco.treeMul}🌲 ×${b.eco.rockMul}🪨 ×${b.eco.wildMul}🦌</span>`;
-  bEl.innerHTML = `🧠 <b>${esc(b.model || 'brain')}</b> ${b.ok === false ? '(last call failed, rules hold)' : ''}<br>` +
+  bEl.innerHTML = `🧠 <b>${esc(b.model || 'brain')}</b>${stateLine}<br>` +
     (b.note ? `“${esc(b.note)}”<br>` : '') +
     `<span style="color:#8a9aad">${esc(w)}${b.day ? ' · day ' + b.day : ''}</span>${extra}`;
   if (evoEl && b.evo) renderEvo(evoEl, b.evo);

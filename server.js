@@ -659,6 +659,8 @@ function snapshot() {
       model: brain.status.strategyModel, ok: brain.status.lastStrategyOk,
       eco: S.eco || null, orders: S.orders || null,
       evo: evolver.evoStatus(),
+      quotaPausedUntil: brain.status.quotaPausedUntil || 0,
+      quotaReason: brain.status.quotaReason || null,
     } : null,
     stats: { ...S.stats },
     pets: S.pets.length, monsters: S.monsters.length,
