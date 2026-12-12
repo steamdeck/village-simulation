@@ -273,6 +273,28 @@ async function addressYou({ name, trait, day, pop, deaths, rites }) {
   return clean && clean.length > 8 ? clean : null;
 }
 
+/* ---- 6. Conversation: a viewer asks a villager something directly.
+ * In character, medieval, short. At awareness ≥2 the villager knows what the
+ * Watcher is; below that, they're baffled but kind. ---- */
+async function converse(who, question) {
+  if (!status.enabled) return null;
+  const knows = (who.aware || 0) >= 2;
+  const { text } = await chatResilient(
+    `You are ${who.name}, a villager in a tiny medieval forest village (no modern things, no electricity, ` +
+    `no knowledge of the world beyond the forest). Trait: ${who.trait || 'quiet and watchful'}. ` +
+    `Right now: ${who.task || 'resting'}${who.weapon ? ', holding a ' + who.weapon : ''}. ` +
+    `It is day ${who.day}${who.night ? ' (night, monsters prowl)' : ''}; ${who.pop} villagers, food ${who.food}, ${who.deaths} dead. ` +
+    (knows
+      ? `You know about the Watcher — the kind presence beyond the sky who looks in on the village. You hold rites: ${(who.rites || []).join('; ') || 'none yet'}. `
+      : `Something impossible just spoke to you from beyond the sky. You don't understand it, but you feel it means no harm. `) +
+    `It asks you: "${String(question).slice(0, 200)}"\n` +
+    `Answer in character in ONE or TWO short sentences, under 40 words total. Warm, simple, a little eerie ` +
+    `when you know what it is. Never break character, never mention AI/models/prompts. No quotes, just the words.`,
+    { maxTokens: 120, temperature: 0.9, timeoutMs: 25000 });
+  const clean = (text || '').replace(/^["']|["']$/g, '').split('\n')[0].trim().slice(0, 300);
+  return clean && clean.length > 8 ? clean : null;
+}
+
 /* ---- sub-brains: small specialists that run on their own timers ----
  * Each keeps its own last-run state in memory.subbrains and writes lessons.
  * All fail safe: null/throw means "keep the coded behavior". */
@@ -343,5 +365,5 @@ async function architect(summary, evoHistory) { // proposes NEW features for the
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
   memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, COUNCIL,
-  addressYou,
+  addressYou, converse,
 };

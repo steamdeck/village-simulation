@@ -61,6 +61,12 @@
     <div class="panel"><h2>They Know 👁</h2><div id="aware" class="s0">…</div></div>
     <div class="panel"><h2>Evolution 🧬</h2><div id="evo" style="font-size:13px">…</div></div>
     <div class="panel"><h2>People</h2><div id="people"></div></div>
+    <div class="panel"><h2>Talk to them 💬</h2>
+      <div style="font-size:12px;color:#8a9aad;margin-bottom:4px">Ask anything — whoever you clicked answers. Otherwise, someone steps forward.</div>
+      <input id="talkbox" maxlength="200" placeholder="Ask the village…" style="width:70%;background:#0b0e12;border:1px solid #2a3340;color:#e8e8e8;border-radius:4px;padding:4px 6px">
+      <button id="talkbtn" style="background:#2a3340;color:#e8e8e8;border:1px solid #3a4450;border-radius:4px;padding:4px 10px;cursor:pointer">Ask</button>
+      <div id="talkstate" style="font-size:12px;color:#8a9aad;margin-top:3px"></div>
+    </div>
     <div class="panel"><h2>Log</h2><div id="log"></div><div id="status"></div></div>
   </aside>
 </main>
@@ -154,9 +160,24 @@ function renderHUD(s) {
     `<span>🪨 <b>${s.stone}</b></span><span>🍖 <b>${s.food}</b></span>` +
     `<span>🔱 spare: <b>${s.spare.spear + s.spare.stones + s.spare.torch}</b></span>` +
     `<span>🐾 pets <b>${s.pets}</b></span><span>⚔️ kills <b>${s.stats.kills}</b></span>` +
-    `<span>👶 births <b>${s.stats.births}</b></span><span>💀 deaths <b>${s.stats.deaths}</b></span>`;
+    `<span>👶 births <b>${s.stats.births}</b></span><span>💀 deaths <b>${s.stats.deaths}</b></span>` +
+    `<span style="color:#8a9aad">📺 <b id="fps">—</b> fps</span>`;
   renderBrain(s.brain);
 }
+
+// FPS: frames actually painted per second (requestAnimationFrame), independent
+// of the 5 Hz sim tick — tells you if YOUR device struggles with the SVG.
+let fpsFrames = 0, fpsLast = performance.now();
+(function fpsLoop() {
+  fpsFrames++;
+  const now = performance.now();
+  if (now - fpsLast >= 1000) {
+    const el = document.getElementById('fps');
+    if (el) el.textContent = Math.round(fpsFrames * 1000 / (now - fpsLast));
+    fpsFrames = 0; fpsLast = now;
+  }
+  requestAnimationFrame(fpsLoop);
+})();
 
 function renderBrain(b) {
   const bEl = document.getElementById('brain');
@@ -266,11 +287,30 @@ function connect() {
     else if (m.type === 'tick') { (m.newLogs || []).forEach(addLog); onSnap(m.snap); }
     else if (m.type === 'gaze' && m.name) { statusEl.textContent = `👁 ${m.name} stares back`; setTimeout(() => { statusEl.textContent = 'live ●'; }, 8000); }
     else if (m.type === 'address' && m.name) { statusEl.textContent = `👁 ${m.name} steps to the fire…`; setTimeout(() => { statusEl.textContent = 'live ●'; }, 15000); }
+    else if (m.type === 'talk' && m.ok === false && m.wait) { talkstate.textContent = 'They need a moment… (one question per 30 s)'; }
+    else if (m.type === 'talk' && m.ok === false) { talkstate.textContent = 'No one answers. (Brain quiet — daily free limit or no key.)'; }
+    else if (m.type === 'talk' && m.ok && m.name) { talkstate.textContent = `${m.name} heard you… the answer appears in the log.`; }
   };
   ws.onclose = () => { statusEl.textContent = 'reconnecting…'; setTimeout(connect, 2000); };
   ws.onerror = () => { try { ws.close(); } catch (_) {} };
 }
 connect();
+
+// 💬 Talk box: send { type:'talk', to:selId, text }. The answer lands in the log.
+const talkbox = document.getElementById('talkbox');
+const talkbtn = document.getElementById('talkbtn');
+const talkstate = document.getElementById('talkstate');
+function sendTalk() {
+  const text = (talkbox.value || '').trim().slice(0, 200);
+  if (!text) return;
+  try {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'talk', to: selId, text }));
+    talkstate.textContent = 'They heard that…';
+    talkbox.value = '';
+  } catch (_) { talkstate.textContent = 'Not connected.'; }
+}
+talkbtn.onclick = sendTalk;
+talkbox.addEventListener('keydown', e => { if (e.key === 'Enter') sendTalk(); });
 </script>
 </body>
 </html>

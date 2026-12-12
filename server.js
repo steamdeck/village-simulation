@@ -647,6 +647,42 @@ function tick() {
   }
 }
 
+// 💬 The talk box: a viewer asks something; a villager answers in character.
+// Cooldowns per socket (30 s) + global (10 s) so quota can't be drained by spam.
+// Every failure is silent-ish: the villager just doesn't answer (coded shrug).
+let lastTalkAt = 0;
+function handleTalk(ws, m) {
+  try {
+    const now = Date.now();
+    if (now - (ws._talkAt || 0) < 30000 || now - lastTalkAt < 10000) {
+      ws.send(JSON.stringify({ type: 'talk', ok: false, wait: true }));
+      return;
+    }
+    const text = String(m.text || '').slice(0, 200).trim();
+    if (text.length < 2) return;
+    const to = S.villagers.find(v => v.id === m.to && v.age >= DAY)
+      || pick(S.villagers.filter(v => v.age >= DAY))
+      || S.villagers[0];
+    if (!to) { ws.send(JSON.stringify({ type: 'talk', ok: false })); return; }
+    ws._talkAt = now; lastTalkAt = now;
+    if (S.presence) S.presence.talks = (S.presence.talks || 0) + 1;
+    log(`💬 You ask ${to.name}: “${text}”`);
+    ws.send(JSON.stringify({ type: 'talk', ok: true, name: to.name }));
+    brain.converse({
+      name: to.name, trait: to.trait, task: to.task, weapon: to.weapon,
+      day: dayNum(), night: S.night, pop: S.villagers.length,
+      food: Math.floor(S.food), deaths: S.stats.deaths,
+      aware: awarenessStage(),
+      rites: (S.presence.rites || []).slice(-3).map(r => r.text),
+    }, text).then(words => {
+      if (words) log(`💬 ${to.name} answers: “${words}”`);
+      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}.`);
+    }).catch(() => {
+      log(`💬 ${to.name} stares at you, then goes back to ${to.task}.`);
+    });
+  } catch (_) { /* never break the socket on a talk */ }
+}
+
 /* ---------------- snapshot for viewers ---------------- */
 function snapshot() {
   return {
@@ -744,6 +780,12 @@ wss.on('connection', ws => {
   ws.on('message', raw => {
     try {
       const m = JSON.parse(raw);
+      // 💬 Talking to the village: { type:'talk', to:<id|null>, text } — you ask,
+      // a villager answers through the AI storyteller. Rate-limited, never blocks.
+      if (m.type === 'talk') {
+        handleTalk(ws, m);
+        return;
+      }
       if (m.type !== 'here') return;
       const out = markPresence('tick');
       if (S.night) S.presenceTicksWatchedNight = (S.presenceTicksWatchedNight || 0) + 1;
