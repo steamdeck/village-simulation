@@ -230,6 +230,22 @@ async function flavor(kind, ctx) {
   return clean && clean.length > 4 ? clean : null;
 }
 
+/* ---- 5. The Addressing: when awareness reaches stage 4, one villager speaks
+ * directly to the watcher. Short, eerie, warm — never breaking the world. ---- */
+async function addressYou({ name, trait, day, pop, deaths, rites }) {
+  if (!status.enabled) return null;
+  const { text } = await chatResilient(
+    `You are ${name}, a villager in a tiny medieval forest village (no modern things). ` +
+    `Trait: ${trait || 'quiet and watchful'}. It is day ${day}; ${pop} villagers remain; ${deaths} have died. ` +
+    `Your village has become aware of a Watcher — a kind presence beyond the sky who looks in on you. ` +
+    `You hold rites for them: ${(rites || []).join('; ') || 'none yet'}. ` +
+    `Now you step to the fire, look straight up past the sky, and speak directly to the Watcher in ONE sentence, ` +
+    `under 25 words. Warm and a little eerie, as if you've always known. No quotes, no stage directions, just the words.`,
+    { maxTokens: 80, temperature: 1.0, timeoutMs: 20000 });
+  const clean = (text || '').replace(/^["']|["']$/g, '').split('\n')[0].trim().slice(0, 200);
+  return clean && clean.length > 8 ? clean : null;
+}
+
 /* ---- sub-brains: small specialists that run on their own timers ----
  * Each keeps its own last-run state in memory.subbrains and writes lessons.
  * All fail safe: null/throw means "keep the coded behavior". */
@@ -300,4 +316,5 @@ async function architect(summary, evoHistory) { // proposes NEW features for the
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
   memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, COUNCIL,
+  addressYou,
 };

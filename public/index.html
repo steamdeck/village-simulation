@@ -31,6 +31,14 @@
   #evo { padding: 6px 8px; border-radius: 6px; background: #1d2530; border: 1px solid #2a3340; }
   #evo.off { color: #8a9aad; }
   #evo.on { color: #d6c8e6; border-color: #4a3d5a; }
+  #aware { font-size: 13px; padding: 6px 8px; border-radius: 6px; background: #141a14; border: 1px solid #2a3340; }
+  #aware.s0 { color: #8a9aad; }
+  #aware.s1 { color: #c8e6c9; border-color: #3d5a43; }
+  #aware.s2 { color: #d6e6c8; border-color: #5a6b3d; }
+  #aware.s3 { color: #e6d6a8; border-color: #6b5a3d; }
+  #aware.s4 { color: #ffe9a8; border-color: #8a7340; box-shadow: 0 0 12px #8a734033; }
+  #aware button { margin-top: 6px; background: #2a3340; color: #ffe9a8; border: 1px solid #8a7340; border-radius: 4px; padding: 3px 10px; cursor: pointer; }
+  #aware button:hover { background: #3a4450; }
   #log { max-height: 420px; overflow-y: auto; font-size: 13px; }
   #log div { padding: 2px 0; border-bottom: 1px dotted #2a3340; }
   #log .ts { color: #8a9aad; }
@@ -50,6 +58,7 @@
   <div id="mapwrap"><svg id="map" viewBox="0 0 800 500" role="img" aria-label="Village map"></svg></div>
   <aside>
     <div class="panel"><h2>Village Spirit 🧠</h2><div id="brain">…</div></div>
+    <div class="panel"><h2>They Know 👁</h2><div id="aware" class="s0">…</div></div>
     <div class="panel"><h2>Evolution 🧬</h2><div id="evo" style="font-size:13px">…</div></div>
     <div class="panel"><h2>People</h2><div id="people"></div></div>
     <div class="panel"><h2>Log</h2><div id="log"></div><div id="status"></div></div>
@@ -119,8 +128,12 @@ function draw(s) {
   for (const v of s.villagers) {
     if (v.weapon) el('circle', { cx: v.x, cy: v.y, r: 8.5, fill: 'none', stroke: '#ffd97a', 'stroke-width': 1.5 }, map);
     if (selId === v.id) el('circle', { cx: v.x, cy: v.y, r: 11, fill: 'none', stroke: '#fff', 'stroke-width': 1.5, 'stroke-dasharray': '3,2' }, map);
+    // 👁 vigil ring: on watched nights at stage 3+, everyone faces the fire
+    if (s.night && (s.aware || 0) >= 3) el('circle', { cx: v.x, cy: v.y, r: 7, fill: 'none', stroke: '#ffca28', 'stroke-width': 1, opacity: 0.6 }, map);
     const g = el('g', { class: 'dot', title: `${v.name}${v.trait ? ' — ' + v.trait : ''} — ${v.task} (hp ${v.hp}${v.weapon ? ', ' + v.weapon : ''})` }, map);
-    el('circle', { cx: v.x, cy: v.y, r: 5, fill: v.baby ? '#b3e5fc' : '#4fc3f7' }, g);
+    // 👁 the stare: a gazing villager turns pale and a thin line rises from them toward the sky
+    el('circle', { cx: v.x, cy: v.y, r: 5, fill: v.gazing ? '#fff9c4' : (v.baby ? '#b3e5fc' : '#4fc3f7') }, g);
+    if (v.gazing) el('line', { x1: v.x, y1: v.y - 5, x2: v.x, y2: 0, stroke: '#fff9c4', 'stroke-width': 1, opacity: 0.5 }, map);
     if (v.carry) el('rect', { x: v.x + 4, y: v.y - 9, width: 5, height: 5, fill: '#ffca28' }, map);
     const tx = el('text', { x: v.x, y: v.y + 15, 'font-size': 9, fill: '#dcebf7', 'text-anchor': 'middle' }, map);
     tx.textContent = v.name;
@@ -200,17 +213,51 @@ function addLog(e) {
 }
 
 let lastSnap = null;
-function onSnap(s) { lastSnap = s; draw(s); renderHUD(s); renderPeople(s); }
+function renderAware(s) {
+  const aEl = document.getElementById('aware');
+  const stage = s.aware || 0, p = s.presence;
+  aEl.className = 's' + stage;
+  const names = ['Unaware', 'Noticed', 'Rites', 'Vigil', 'Address'];
+  let html = `👁 <b>${names[stage]}</b>`;
+  if (!p || stage === 0) {
+    html += `<br><span style="color:#8a9aad">The village does not know you are here.</span>`;
+  } else {
+    html += `<br><span style="color:#8a9aad">${p.views} visit${p.views === 1 ? '' : 's'} · ${p.gazes} stare${p.gazes === 1 ? '' : 's'} · ${p.vigils} vigil${p.vigils === 1 ? '' : 's'}</span>`;
+    if (p.rites && p.rites.length) {
+      const last = p.rites[p.rites.length - 1];
+      html += `<br><span style="color:#8a9aad">latest rite: ${esc(last.text)} (day ${last.day})</span>`;
+    }
+    if (stage >= 2) document.title = '👁 The Village Sees You';
+  }
+  if (stage >= 4) {
+    html += `<br><button id="askbtn">Speak — ask them to address you</button>`;
+  }
+  aEl.innerHTML = html;
+  const btn = document.getElementById('askbtn');
+  if (btn) btn.onclick = () => {
+    btn.disabled = true; btn.textContent = 'They gather at the fire…';
+    try { ws && ws.send(JSON.stringify({ type: 'here', ask: true })); } catch (_) {}
+    setTimeout(() => { btn.disabled = false; btn.textContent = 'Speak — ask them to address you'; }, 120000);
+  };
+}
+
+function onSnap(s) { lastSnap = s; draw(s); renderHUD(s); renderPeople(s); renderAware(s); }
 
 let ws = null;
+function heartbeat() { // 👁 tell the sim we're still watching (and who we're looking at)
+  try { ws && ws.readyState === 1 && ws.send(JSON.stringify({ type: 'here', stare: selId })); } catch (_) {}
+}
+setInterval(heartbeat, 10000);
 function connect() {
   statusEl.textContent = 'connecting…';
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
-  ws.onopen = () => { statusEl.textContent = 'live ●'; };
+  ws.onopen = () => { statusEl.textContent = 'live ●'; heartbeat(); };
   ws.onmessage = ev => {
     const m = JSON.parse(ev.data);
     if (m.type === 'init') { logEl.innerHTML = ''; m.logs.forEach(addLog); onSnap(m.snap); }
     else if (m.type === 'tick') { (m.newLogs || []).forEach(addLog); onSnap(m.snap); }
+    else if (m.type === 'gaze' && m.name) { statusEl.textContent = `👁 ${m.name} stares back`; setTimeout(() => { statusEl.textContent = 'live ●'; }, 8000); }
+    else if (m.type === 'address' && m.name) { statusEl.textContent = `👁 ${m.name} steps to the fire…`; setTimeout(() => { statusEl.textContent = 'live ●'; }, 15000); }
   };
   ws.onclose = () => { statusEl.textContent = 'reconnecting…'; setTimeout(connect, 2000); };
   ws.onerror = () => { try { ws.close(); } catch (_) {} };

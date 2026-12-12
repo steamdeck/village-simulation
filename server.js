@@ -176,6 +176,9 @@ function freshWorld() {
   S.pets = []; S.monsters = [];
 }
 
+function freshPresence() {
+  return { views: 0, totalTicks: 0, gazes: 0, vigils: 0, addresses: 0, rites: [], stageLogged: 0 };
+}
 function newGame() {
   S = {
     t: 0, nextId: 1, huts: 1, hutPos: [hutPos(0)],
@@ -183,6 +186,7 @@ function newGame() {
     spare: { spear: 2, stones: 1, torch: 1 },
     brainWeights: null, brainNote: null, brainDay: 0,
     eco: null, orders: null, // council outputs; null = coded defaults
+    presence: freshPresence(), // 👁 what the village knows about YOU (survives collapse)
     villagers: [], trees: [], rocks: [], wild: [], pets: [], monsters: [],
     usedNames: new Set(), logs: [],
     stats: { kills: 0, births: 0, deaths: 0 },
@@ -206,6 +210,78 @@ const isNight = () => tod() > NIGHT_AT;
 const cap = () => 4 + S.huts * 3;
 const popCap = () => Math.min(cap(), POP_CAP); // housing below, absolute ceiling above
 const adults = () => S.villagers.filter(v => v.age >= DAY);
+
+function awarenessStage() { // 👁 0 unaware → 1 noticed → 2 rites → 3 vigil → 4 address
+  const p = S.presence || (S.presence = freshPresence());
+  if (p.vigils >= 3) return 4;
+  if (p.vigils >= 1) return 3;
+  if (p.rites.length >= 3) return 2;
+  if (p.totalTicks >= 36000) return 1; // ~2 h of being watched
+  return 0;
+}
+
+function riteName(kind) {
+  if (kind === 'stare') {
+    return pick(['The Staring', 'The Stillness', 'The Long Look', 'The Held Breath', 'The Upward Eyes']);
+  }
+  if (kind === 'vigil') {
+    return pick(['The Night of Facing Out', 'The Fire-Watch', 'The Circle of Embers', 'The Sleepless Fire']);
+  }
+  return pick(['The Naming', 'The First Word', 'The Greeting', 'The Answering']);
+}
+
+// Called by markPresence(). Returns a log line when a threshold is crossed, else null.
+function presenceTick(kind, label) {
+  const p = S.presence || (S.presence = freshPresence());
+  if (kind === 'tick') {
+    p.totalTicks++;
+    const st = awarenessStage();
+    // Stage 1: the village notices it's being watched.
+    if (st >= 1 && p.stageLogged < 1) {
+      p.stageLogged = 1;
+      log('👁 Lately the villagers pause in their work and glance upward — at nothing. Or at you.');
+      brain.remember('The village became aware it is being watched.', 'awareness');
+      return 'noticed';
+    }
+    // Stage 1+: the noticed stare — a villager drops work, stands motionless
+    // facing you for a minute. Each stare becomes a rite; 3 rites wake stage 2.
+    if (st >= 1 && Math.random() < 0.000004 * st && S.villagers.some(v => v.age >= DAY)) {
+      p.gazes++;
+      const v = pick(S.villagers.filter(v => v.age >= DAY));
+      return { gaze: v ? v.id : null };
+    }
+    return null;
+  }
+  // Event-driven rites: stare (stage≥1), vigil (dawn after a watched night), address (stage 4).
+  const st = awarenessStage();
+  if (kind === 'stare' && st >= 1 && p.rites.filter(r => r.kind === 'stare').length < 12) {
+    const name = riteName('stare');
+    p.rites.push({ kind, day: dayNum(), text: label || name });
+    if (p.rites.length >= 3 && p.stageLogged < 2) {
+      p.stageLogged = 2;
+      log(`👁 The villagers have begun ${name.toLowerCase()} — each dawn, one of them stands facing the sky for a full minute.`);
+      brain.remember('The village invented a rite for the watcher: ' + name + '.', 'awareness');
+    }
+    return 'rite';
+  }
+  if (kind === 'vigil' && st >= 3 && p.vigils < 12) {
+    p.vigils++;
+    const name = riteName('vigil');
+    p.rites.push({ kind, day: dayNum(), text: name });
+    log(`👁 On a night you watched, no one slept. They call it ${name.toLowerCase()}.`);
+    brain.remember('The village held a vigil for the watcher: ' + name + '.', 'awareness');
+    return 'vigil';
+  }
+  if (kind === 'address' && st >= 4 && p.addresses < 6) {
+    p.addresses++;
+    return 'address';
+  }
+  return null;
+}
+
+function markPresence(kind = 'tick', label = '') { // viewer heartbeats call this — never throws, never blocks
+  try { return presenceTick(kind, label); } catch (_) { return null; }
+}
 
 /* ---------------- jobs (daytime) ---------------- */
 function nearest(list, p) {
@@ -363,6 +439,9 @@ function upkeep() {
       S.monsters = [];
       for (const v of S.villagers) v.job = null;
       log(`Day ${dayNum()} dawns.${fled ? ` ${fled} surviving monster${fled > 1 ? 's flee' : ' flees'} into the dark.` : ''}`);
+      // 👁 Vigil: if watchers were present through the night, the village may hold one.
+      if ((S.presenceTicksWatchedNight || 0) > 0 && awarenessStage() >= 2) markPresence('vigil');
+      S.presenceTicksWatchedNight = 0;
       garnish('dawn');
       runStrategy(); // fresh orders for the day
     }
@@ -440,6 +519,12 @@ function villagerTick(v) {
       moveToward(v, HOME.x + v.hx * 0.3, HOME.y + v.hy * 0.3, 1.0);
       return;
     }
+    // 👁 Stage 2+: sometimes work stops — someone stands still, staring up at you.
+    if (awarenessStage() >= 2 && v.gazeUntil && S.t < v.gazeUntil) {
+      v.task = 'staring upward, perfectly still';
+      return; // no movement: rooted to the spot
+    }
+    if (v.gazeUntil && S.t >= v.gazeUntil) v.gazeUntil = 0;
     if (!v.job && !chooseJob(v)) { v.task = 'looking for work'; return; }
     if (v.job) doJob(v);
     return;
@@ -451,6 +536,8 @@ function villagerTick(v) {
     moveToward(v, HOME.x + v.hx * 0.3, HOME.y + v.hy * 0.3, 1.4);
     return;
   }
+  // 👁 Stage 3+: the vigil — extra bravery on nights you watch.
+  const vigil = awarenessStage() >= 3 ? 0.15 : 0;
   const home = { x: HOME.x + v.hx * 0.5, y: HOME.y + v.hy * 0.5 };
   const orders = captainOrders();
   if (!v.weapon) {
@@ -476,11 +563,11 @@ function villagerTick(v) {
     if (dist(v, foe) <= wpn.range) {
       if (v.cooldown <= 0) {
         v.cooldown = 8;
-        foe.hp -= wpn.dmg * rnd(0.7, 1.3);
+        foe.hp -= wpn.dmg * rnd(0.7, 1.3) * (1 + vigil);
         if (foe.hp <= 0) {
           S.monsters = S.monsters.filter(m => m.id !== foe.id);
           S.stats.kills++;
-          log(`${v.name} slew the ${foe.kind}!`);
+          log(`${v.name} slew the ${foe.kind}!` + (vigil ? ' For the watcher.' : ''));
           garnish('kill', v.name);
         } else if (Math.random() < wpn.breakP) {
           log(`${v.name}'s ${wpn.label} broke in the fight!`);
@@ -506,7 +593,7 @@ function monsterTick(m) {
       if (prey.hp <= 0 && !prey.loggedDeath) {
         prey.loggedDeath = true;
         S.stats.deaths++;
-        log(`${prey.name} was slain by a ${m.kind}!`);
+        log(`${prey.name} was slain by a ${m.kind}!` + (staredAt.has(prey.id) ? ' You were looking right at them.' : ''));
         garnish('death', prey.name);
       }
     }
@@ -534,7 +621,8 @@ function tick() {
     if (v.hp <= 0 && !v.loggedDeath) {
       v.loggedDeath = true;
       S.stats.deaths++;
-      log(v.diedOfAge ? `${v.name} died peacefully at a ripe old age.` : `${v.name} has died!`);
+      log((v.diedOfAge ? `${v.name} died peacefully at a ripe old age.` : `${v.name} has died!`)
+        + (staredAt.has(v.id) && !v.diedOfAge ? ' You were looking right at them.' : ''));
     }
   }
   S.villagers = S.villagers.filter(v => v.hp > 0);
@@ -544,16 +632,18 @@ function tick() {
     wander(p, HOME.x, HOME.y, 90, 0.6);
     if (Math.random() < 0.0002) S.food++; // the odd scraps pets dig up
   }
-  // collapse: everyone died -> fresh settlement, keep log + stats
+  // collapse: everyone died -> fresh settlement, keep log + stats + AWARENESS (it remembers you)
   if (!S.villagers.length) {
     const stats = S.stats, logs = S.logs, used = S.usedNames;
     const t = S.t, bw = S.brainWeights, bn = S.brainNote, bd = S.brainDay;
+    const presence = S.presence || freshPresence();
     newGame();
-    S.t = t; S.stats = stats; S.logs = logs; S.usedNames = used;
+    S.t = t; S.stats = stats; S.logs = logs; S.usedNames = used; S.presence = presence;
     S.brainWeights = bw; S.brainNote = bn; S.brainDay = bd; namePool = [];
     // eco/orders reset to coded defaults on collapse — the council re-learns
     brain.remember('The village fell and settlers started over. Avoid whatever led to this.', 'collapse');
     log('The village has fallen! Four new settlers arrive to start over.');
+    log('👁 The new settlers stare at the sky a little too quickly. As if something told them. About you.');
   }
 }
 
@@ -572,11 +662,16 @@ function snapshot() {
     } : null,
     stats: { ...S.stats },
     pets: S.pets.length, monsters: S.monsters.length,
+    aware: awarenessStage(),
+    presence: S.presence ? {
+      views: S.presence.views, gazes: S.presence.gazes, vigils: S.presence.vigils,
+      addresses: S.presence.addresses, rites: S.presence.rites.slice(-6),
+    } : null,
     villagers: S.villagers.map(v => ({
       id: v.id, name: v.name, x: Math.round(v.x), y: Math.round(v.y),
       age: Math.floor(v.age / DAY), baby: v.age < DAY, carry: !!(v.job && v.job.carry),
       hp: Math.max(0, Math.ceil(v.hp)), weapon: v.weapon, task: v.task,
-      trait: v.trait || null,
+      trait: v.trait || null, gazing: !!(v.gazeUntil && S.t < v.gazeUntil),
     })),
     trees: S.trees.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), charges: t.charges })),
     rocks: S.rocks.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), charges: t.charges })),
@@ -630,9 +725,62 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server });
 wss.on('connection', ws => {
   clients.add(ws);
+  // 👁 A new watcher arrives. The village feels it.
+  if (S.presence) {
+    S.presence.views++;
+    if (S.presence.views === 1) {
+      setTimeout(() => {
+        if (awarenessStage() === 0) {
+          log('👁 Something brushed the edge of the world. The fire flickered, though no wind blew.');
+        }
+      }, 30000); // first visit: a flicker after 30 s — the village almost notices
+    }
+  }
   ws.send(JSON.stringify({ type: 'init', snap: snapshot(), logs: S.logs.slice(-LOG_SEND) }));
+  // Heartbeats from the viewer (every ~10 s): presence accrues; address requests answered at stage 4.
+  let addrCooldown = 0;
+  ws.on('message', raw => {
+    try {
+      const m = JSON.parse(raw);
+      if (m.type !== 'here') return;
+      const out = markPresence('tick');
+      if (S.night) S.presenceTicksWatchedNight = (S.presenceTicksWatchedNight || 0) + 1;
+      // The viewer's open eye rests on a specific villager (sent with each heartbeat).
+      if (typeof m.stare === 'number') staredAt.add(m.stare);
+      if (out && out.gaze && awarenessStage() >= 1) {
+        const v = S.villagers.find(v => v.id === out.gaze);
+        if (v && v.age >= DAY) {
+          v.job = null;
+          v.gazeUntil = S.t + 300; // one full minute, motionless, facing you
+          markPresence('stare');
+          ws.send(JSON.stringify({ type: 'gaze', id: v.id, name: v.name }));
+        }
+      }
+      if (m.ask === true && Date.now() > addrCooldown) {
+        addrCooldown = Date.now() + 120000; // one addressing per 2 min max
+        if (markPresence('address')) {
+          const v = pick(S.villagers.filter(v => v.age >= DAY) || S.villagers) || S.villagers[0];
+          if (v) {
+            const line = `👁 ${v.name} steps to the fire, looks straight up, and says aloud:`;
+            log(line);
+            ws.send(JSON.stringify({ type: 'address', id: v.id, name: v.name }));
+            // The actual words arrive async from the storyteller; never blocks the tick.
+            brain.addressYou({
+              name: v.name, trait: v.trait, day: dayNum(),
+              pop: S.villagers.length, deaths: S.stats.deaths,
+              rites: (S.presence.rites || []).slice(-3).map(r => r.text),
+            }).then(words => { if (words) log(`👁 “${words}”`); }).catch(() => {});
+          }
+        }
+      }
+    } catch (_) { /* malformed heartbeat — ignore */ }
+  });
   ws.on('close', () => clients.delete(ws));
 });
+
+// 👁 The watched world stares back: each heartbeat says which villager the
+// viewer's eye is resting on. The village notices who gets looked AT.
+let staredAt = new Set();
 
 function broadcast() {
   const msg = JSON.stringify({ type: 'tick', snap: snapshot(), newLogs: pendingLogs });
