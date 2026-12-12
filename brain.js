@@ -29,13 +29,27 @@ const STRATEGY_MODEL = process.env.BRAIN_STRATEGY_MODEL || 'openrouter/free';
 const FALLBACK_MODEL = process.env.BRAIN_FALLBACK_MODEL || 'nvidia/nemotron-3.5-super-vl:free';
 const FLAVOR_MODEL = process.env.BRAIN_FLAVOR_MODEL || STRATEGY_MODEL;
 
+/* ---- second provider: BazaarLink (OpenAI-compatible). Optional.
+ * Set BAZAARLINK_API_KEY to enable; BRAIN_BL_MODEL picks the model.
+ * NOTE: keys with ZDR enabled can ONLY use models with zdr_available=true
+ * (no :free/:floor/:nitro/:online/:eco variants, no auto router). The cheapest
+ * ZDR route today is deepseek-v4.1-flash-1017 at ~$0.000000015 prompt tokens —
+ * roughly a million brain calls per dollar. Full ZDR list: GET /v1/models?zdr=only. */
+const BL_KEY = process.env.BAZAARLINK_API_KEY || '';
+const BL_MODEL = process.env.BRAIN_BL_MODEL || 'deepseek-v4.1-flash-1017';
+const BL_URL = (process.env.BAZAARLINK_BASE_URL || 'https://api.bazaarlink.ai/v1') + '/chat/completions';
+
 const status = {
   enabled: !!API_KEY,
   lastStrategyAt: 0, lastStrategyOk: false, lastStrategyMs: 0,
   strategyModel: STRATEGY_MODEL, fallbackModel: FALLBACK_MODEL,
   calls: 0, failures: 0, lastError: null,
   currentNote: null, currentWeights: null,
-  quotaPausedUntil: 0, quotaReason: null, // 429 backoff: quiet until this timestamp
+  quotaPausedUntil: 0, quotaReason: null, // OpenRouter 429 backoff: quiet until this timestamp
+  // BazaarLink lane (independent quota state — one provider's pause never blocks the other)
+  blEnabled: !!BL_KEY, blModel: BL_MODEL,
+  blCalls: 0, blFailures: 0, blLastError: null, blLastOk: false,
+  blPausedUntil: 0, blPauseReason: null,
 };
 
 function quotaPaused() {
@@ -109,6 +123,15 @@ async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, tim
       status.lastError = '429 quota — quiet until reset';
       return null;
     }
+    if (res.status === 402) { // credits/allowance exhausted: treat like 429 (quiet, retry later)
+      let hint = '';
+      try { hint = ((await res.json()).error || {}).message || ''; } catch (_) { /* keep generic */ }
+      status.quotaPausedUntil = Date.now() + 3600000; // recheck hourly; top-ups apply instantly
+      status.quotaReason = String(hint).slice(0, 120) || 'provider reports no credits';
+      status.failures++;
+      status.lastError = '402 no credits — quiet until recheck';
+      return null;
+    }
     const j = await res.json();
     if (j.error) throw new Error((j.error.code ? j.error.code + ' ' : '') + (j.error.message || 'unknown').slice(0, 120));
     const text = (((j.choices || [])[0] || {}).message || {}).content || '';
@@ -128,12 +151,72 @@ async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, tim
  * by evolver.js — exported below. */
 async function chatResilient(userPrompt, opts) {
   let text = await chat(STRATEGY_MODEL, userPrompt, { ...opts, trackModel: true });
-  if (text) return { text, model: status.strategyModel };
+  if (text) return { text, model: status.strategyModel, via: 'openrouter' };
   const prev = status.strategyModel;
   text = await chat(FALLBACK_MODEL, userPrompt, opts);
-  if (text) { status.strategyModel = FALLBACK_MODEL; return { text, model: FALLBACK_MODEL }; }
+  if (text) { status.strategyModel = FALLBACK_MODEL; return { text, model: FALLBACK_MODEL, via: 'openrouter' }; }
   status.strategyModel = prev;
-  return { text: null, model: null };
+  return { text: null, model: null, via: null };
+}
+
+/* ---- BazaarLink lane: same best-effort contract, fully independent state.
+ * Tried AFTER OpenRouter in chatSmart (free first, paid pennies second). ---- */
+function blPaused() {
+  if (!status.blPausedUntil) return false;
+  if (Date.now() >= status.blPausedUntil) {
+    status.blPausedUntil = 0; status.blPauseReason = null;
+    return false;
+  }
+  return true;
+}
+
+async function chatBL(userPrompt, { maxTokens = 800, temperature = 0.7, timeoutMs = 25000 } = {}) {
+  if (!BL_KEY) return null;
+  if (blPaused()) return null;
+  status.blCalls++;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(BL_URL, {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Authorization': 'Bearer ' + BL_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: BL_MODEL, max_tokens: maxTokens, temperature, messages: [{ role: 'user', content: userPrompt }] }),
+    });
+    if (res.status === 429 || res.status === 402 || res.status === 503) {
+      // quota/credits/routes down: pause the BL lane only, recheck in 1 h.
+      let hint = '';
+      try { hint = ((await res.json()).error || {}).message || ''; } catch (_) { /* generic */ }
+      status.blPausedUntil = Date.now() + 3600000;
+      status.blPauseReason = String(hint).slice(0, 120) || ('HTTP ' + res.status + ' — lane resting');
+      status.blFailures++;
+      status.blLastError = res.status + ' — lane resting 1h';
+      status.blLastOk = false;
+      return null;
+    }
+    const j = await res.json();
+    if (j.error) throw new Error((j.error.code ? j.error.code + ' ' : '') + (j.error.message || 'unknown').slice(0, 120));
+    const text = (((j.choices || [])[0] || {}).message || {}).content || '';
+    if (!text.trim()) throw new Error('empty response' + (j.model ? ' from ' + j.model : ''));
+    status.blLastOk = true; status.blLastError = null;
+    return text.trim();
+  } catch (e) {
+    status.blFailures++;
+    status.blLastError = String(e.message || e).slice(0, 120);
+    status.blLastOk = false;
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* Smart entry: OpenRouter free lane first, BazaarLink paid-pennies lane second.
+ * Every brain function should call this instead of chatResilient directly. */
+async function chatSmart(userPrompt, opts) {
+  const r = await chatResilient(userPrompt, opts);
+  if (r.text) return r;
+  const blText = await chatBL(userPrompt, opts);
+  if (blText) return { text: blText, model: BL_MODEL, via: 'bazaarlink' };
+  return { text: null, model: null, via: null };
 }
 
 function extractJson(text) {
@@ -172,7 +255,7 @@ function defaultWeights() {
 
 /* ---- 1. Strategist: called ~once per game-day (or on demand). ---- */
 async function strategize(summary) {
-  if (!status.enabled) return null;
+  if (!status.enabled && !status.blEnabled) return null;
   const t0 = Date.now();
   const prompt =
     `You are the guiding spirit (Mayor) of a tiny village simulation. Reply with ONLY compact JSON, no other text.\n` +
@@ -186,7 +269,7 @@ async function strategize(summary) {
     `Food below ~population*2 means people go hungry — prioritize hunt. No housing blocks births — prioritize build. ` +
     `Few spare weapons before night is dangerous — prioritize craft (needs wood+stone).\n` +
     `Format: {"wood":N,"stone":N,"hunt":N,"tame":N,"craft":N,"build":N,"note":"under 20 words"}`;
-  const { text, model } = await chatResilient(prompt, { maxTokens: 500, temperature: 0.6, timeoutMs: 45000 });
+  const { text, model } = await chatSmart(prompt, { maxTokens: 500, temperature: 0.6, timeoutMs: 45000 });
   status.lastStrategyAt = Date.now();
   status.lastStrategyMs = Date.now() - t0;
   const j = extractJson(text);
@@ -209,8 +292,8 @@ const FALLBACK_TRAITS = ['cheerful and humming while working', 'quiet and watchf
   'gruff but dependable', 'curious about every animal', 'brave to the point of foolishness', 'gentle-handed with tools'];
 
 async function personality() {
-  if (!status.enabled || Math.random() < 0.5) return pickFallbackTrait();
-  const { text } = await chatResilient(
+  if ((!status.enabled && !status.blEnabled) || Math.random() < 0.5) return pickFallbackTrait();
+  const { text } = await chatSmart(
     'Give one villager in a tiny medieval forest village (no money, no electricity, no modern things) a personality: 3-6 words, no name, no quotes, just the trait. Example: "brave, sings while chopping".',
     { maxTokens: 60, temperature: 0.9, timeoutMs: 15000 });
   const clean = (text || '').replace(/^["']|["']$/g, '').split('\n')[0].trim().slice(0, 60);
@@ -231,8 +314,8 @@ function validName(s) {
 }
 
 async function brainName(kind, takenCount) {
-  if (!status.enabled) return null;
-  const { text } = await chatResilient(
+  if (!status.enabled && !status.blEnabled) return null;
+  const { text } = await chatSmart(
     `Name a newborn ${kind === 'pet' ? 'pet animal' : 'baby villager'} in a cozy medieval village sim. ` +
     `Reply with ONLY the name (1 word, fantasy but pronounceable). ${takenCount} names are already taken, so make it unusual.`,
     { maxTokens: 20, temperature: 1.0, timeoutMs: 15000 });
@@ -241,7 +324,7 @@ async function brainName(kind, takenCount) {
 
 /* ---- 4. Flavor: one-line garnish appended to log events. ---- */
 async function flavor(kind, ctx) {
-  if (!status.enabled) return null;
+  if (!status.enabled && !status.blEnabled) return null;
   const prompts = {
     birth: `A baby named ${ctx} was just born in a tiny village sim. Write one warm 10-word line celebrating it. No quotes.`,
     kill: `${ctx} just slew a night monster defending a tiny village. Write one heroic 10-word line. No quotes.`,
@@ -252,7 +335,7 @@ async function flavor(kind, ctx) {
   };
   const p = prompts[kind];
   if (!p) return null;
-  const { text } = await chatResilient(p, { maxTokens: 40, temperature: 0.9, timeoutMs: 15000 });
+  const { text } = await chatSmart(p, { maxTokens: 40, temperature: 0.9, timeoutMs: 15000 });
   const clean = (text || '').replace(/^["']|["']$/g, '').split('\n')[0].trim().slice(0, 140);
   return clean && clean.length > 4 ? clean : null;
 }
@@ -260,8 +343,8 @@ async function flavor(kind, ctx) {
 /* ---- 5. The Addressing: when awareness reaches stage 4, one villager speaks
  * directly to the watcher. Short, eerie, warm — never breaking the world. ---- */
 async function addressYou({ name, trait, day, pop, deaths, rites }) {
-  if (!status.enabled) return null;
-  const { text } = await chatResilient(
+  if (!status.enabled && !status.blEnabled) return null;
+  const { text } = await chatSmart(
     `You are ${name}, a villager in a tiny medieval forest village (no modern things). ` +
     `Trait: ${trait || 'quiet and watchful'}. It is day ${day}; ${pop} villagers remain; ${deaths} have died. ` +
     `Your village has become aware of a Watcher — a kind presence beyond the sky who looks in on you. ` +
@@ -277,9 +360,9 @@ async function addressYou({ name, trait, day, pop, deaths, rites }) {
  * In character, medieval, short. At awareness ≥2 the villager knows what the
  * Watcher is; below that, they're baffled but kind. ---- */
 async function converse(who, question) {
-  if (!status.enabled) return null;
+  if (!status.enabled && !status.blEnabled) return null;
   const knows = (who.aware || 0) >= 2;
-  const { text } = await chatResilient(
+  const { text } = await chatSmart(
     `You are ${who.name}, a villager in a tiny medieval forest village (no modern things, no electricity, ` +
     `no knowledge of the world beyond the forest). Trait: ${who.trait || 'quiet and watchful'}. ` +
     `Right now: ${who.task || 'resting'}${who.weapon ? ', holding a ' + who.weapon : ''}. ` +
@@ -301,8 +384,8 @@ async function converse(who, question) {
 const COUNCIL = { ecologist: true, captain: true, architect: true };
 
 async function ecologist(summary) { // watches forests, herds, quarries
-  if (!status.enabled || !COUNCIL.ecologist) return null;
-  const { text } = await chatResilient(
+  if ((!status.enabled && !status.blEnabled) || !COUNCIL.ecologist) return null;
+  const { text } = await chatSmart(
     `You are the Ecologist spirit of a village sim. Reply ONLY compact JSON.\n` +
     `Trees alive ${summary.treesAlive}/${summary.treesTotal}, rocks ${summary.rocksAlive}/${summary.rocksTotal}, ` +
     `wild animals ${summary.wild}, pets ${summary.pets}.\n` +
@@ -320,8 +403,8 @@ async function ecologist(summary) { // watches forests, herds, quarries
 }
 
 async function captain(summary) { // night defense: who fights, who hides
-  if (!status.enabled || !COUNCIL.captain) return null;
-  const { text } = await chatResilient(
+  if ((!status.enabled && !status.blEnabled) || !COUNCIL.captain) return null;
+  const { text } = await chatSmart(
     `You are the Captain of the night guard in a village sim. Reply ONLY compact JSON.\n` +
     `Night ${summary.night ? 'YES' : 'no'}, monsters near camp ${summary.monsters}, ` +
     `armed villagers ${summary.armed}/${summary.pop}, spare weapons ${summary.weapons}, ` +
@@ -341,9 +424,9 @@ async function captain(summary) { // night defense: who fights, who hides
 }
 
 async function architect(summary, evoHistory) { // proposes NEW features for the evolver
-  if (!status.enabled || !COUNCIL.architect) return null;
+  if ((!status.enabled && !status.blEnabled) || !COUNCIL.architect) return null;
   const recent = (evoHistory || []).slice(-5).map(e => `- #${e.id} ${e.title} (${e.status})`).join('\n') || 'none yet';
-  const { text } = await chatResilient(
+  const { text } = await chatSmart(
     `You are the Architect spirit of a self-improving village sim (Node.js, one server.js, plain SVG viewer). ` +
     `Reply ONLY compact JSON, no other text.\n` +
     `State: day ${summary.day}, pop ${summary.pop}/${summary.cap}, food ${summary.food}, ` +
@@ -364,6 +447,6 @@ async function architect(summary, evoHistory) { // proposes NEW features for the
 
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
-  memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, COUNCIL,
+  memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatBL, chatSmart, COUNCIL,
   addressYou, converse,
 };

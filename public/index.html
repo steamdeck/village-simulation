@@ -200,6 +200,12 @@ function renderBrain(b) {
   let extra = '';
   if (b.orders) extra += `<br><span style="color:#8a9aad">🛡️ engage ${b.orders.engageRange}px · unarmed ${b.orders.unarmed}</span>`;
   if (b.eco) extra += `<br><span style="color:#8a9aad">🌿 regrow ×${b.eco.treeMul}🌲 ×${b.eco.rockMul}🪨 ×${b.eco.wildMul}🦌</span>`;
+  if (b.bl) {
+    const paused = b.bl.pausedUntil && b.bl.pausedUntil > Date.now();
+    extra += `<br><span style="color:#8a9aad">🔗 BazaarLink <b>${esc(b.bl.model || '')}</b> · ${b.bl.calls} calls ` +
+      (paused ? `· ⏳ resting (${esc(b.bl.reason || '')})` : (b.bl.ok ? '· alive' : (b.bl.error ? `· last: ${esc(b.bl.error)}` : '· standby'))) +
+      `</span>`;
+  }
   bEl.innerHTML = `🧠 <b>${esc(b.model || 'brain')}</b>${stateLine}<br>` +
     (b.note ? `“${esc(b.note)}”<br>` : '') +
     `<span style="color:#8a9aad">${esc(w)}${b.day ? ' · day ' + b.day : ''}</span>${extra}`;

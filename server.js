@@ -117,7 +117,7 @@ function stateSummary() {
 }
 
 async function runStrategy() { // ~once per game-day: ask the AI to steer job priorities
-  if (!brain.status.enabled || strategyInflight) return;
+  if ((!brain.status.enabled && !brain.status.blEnabled) || strategyInflight) return;
   strategyInflight = true;
   try {
     const res = await brain.strategize(stateSummary());
@@ -664,7 +664,7 @@ function handleTalk(ws, m) {
       || pick(S.villagers.filter(v => v.age >= DAY))
       || S.villagers[0];
     if (!to) { ws.send(JSON.stringify({ type: 'talk', ok: false })); return; }
-    if (!brain.status.enabled) {
+    if (!brain.status.enabled && !brain.status.blEnabled) {
       log(`💬 You ask ${to.name}: “${text}”`);
       log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
       ws.send(JSON.stringify({ type: 'talk', ok: false }));
@@ -682,9 +682,13 @@ function handleTalk(ws, m) {
       rites: ((S.presence && S.presence.rites) || []).slice(-3).map(r => r.text),
     }, text).then(words => {
       if (words) log(`💬 ${to.name} answers: “${words}”`);
-      else if (!brain.status.enabled) log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
+      else if (!brain.status.enabled && !brain.status.blEnabled) log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
+      else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil
+        && brain.status.blPausedUntil && Date.now() < brain.status.blPausedUntil)
+        log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (Both brains resting — OpenRouter: ${brain.status.quotaReason || 'quota'}; BazaarLink: ${brain.status.blPauseReason || 'paused'}.)`);
       else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (Brain resting — free-model daily limit, back at reset.)`);
-      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (The words didn't come: ${brain.status.lastError || 'AI call failed'}.)`);
+      else if (brain.status.blPausedUntil && Date.now() < brain.status.blPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (BazaarLink lane resting: ${brain.status.blPauseReason || 'paused'}.)`);
+      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (The words didn't come: ${brain.status.lastError || brain.status.blLastError || 'AI call failed'}.)`);
     }).catch(() => {
       log(`💬 ${to.name} stares at you, then goes back to ${to.task}.`);
     });
@@ -698,13 +702,18 @@ function snapshot() {
     pop: S.villagers.length, cap: popCap(),
     wood: S.wood, stone: Math.floor(S.stone), food: Math.floor(S.food),
     spare: { ...S.spare }, huts: S.huts, hutPos: S.hutPos,
-    brain: brain.status.enabled ? {
+    brain: (brain.status.enabled || brain.status.blEnabled) ? {
       note: S.brainNote, weights: S.brainWeights, day: S.brainDay,
       model: brain.status.strategyModel, ok: brain.status.lastStrategyOk,
       eco: S.eco || null, orders: S.orders || null,
       evo: evolver.evoStatus(),
       quotaPausedUntil: brain.status.quotaPausedUntil || 0,
       quotaReason: brain.status.quotaReason || null,
+      bl: brain.status.blEnabled ? {
+        model: brain.status.blModel, ok: brain.status.blLastOk, calls: brain.status.blCalls,
+        pausedUntil: brain.status.blPausedUntil || 0, reason: brain.status.blPauseReason || null,
+        error: brain.status.blLastError || null,
+      } : null,
     } : null,
     stats: { ...S.stats },
     pets: S.pets.length, monsters: S.monsters.length,
@@ -919,8 +928,8 @@ function scheduleEvolution() {
 }
 
 load();
-if (brain.status.enabled) { runStrategy(); refillNames(); runCouncil(); scheduleEvolution(); }
-else console.log('No OPENROUTER_API_KEY — running on coded rules only.');
+if (brain.status.enabled || brain.status.blEnabled) { runStrategy(); refillNames(); runCouncil(); scheduleEvolution(); }
+else console.log('No AI keys (OPENROUTER_API_KEY / BAZAARLINK_API_KEY) — running on coded rules only.');
 console.log(`Village simulation live: day ${dayNum()}, ${S.villagers.length} villagers.`);
 server.listen(PORT, () => console.log(`Watch at http://localhost:${PORT}`));
 const loop = setInterval(() => { tick(); broadcast(); }, 1000 / TPS);
