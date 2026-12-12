@@ -193,7 +193,9 @@ function renderBrain(b) {
   if (b.quotaPausedUntil && b.quotaPausedUntil > Date.now()) {
     const mins = Math.max(1, Math.round((b.quotaPausedUntil - Date.now()) / 60000));
     const when = mins >= 60 ? `~${Math.round(mins / 60)}h` : `~${mins} min`;
-    stateLine = `<br><span style="color:#e0b46a">⏳ Free-model daily limit reached — brain rests, rules hold. Back ${when}. (${esc(b.quotaReason || '')})</span>`;
+    stateLine = `<br><span style="color:#e0b46a">⏳ OpenRouter credits exhausted — paid lanes carry the brain. Back ${when}. (${esc(b.quotaReason || '')})</span>`;
+  } else if (b.orCooling && b.orCooling.length) {
+    stateLine = `<br><span style="color:#8a9aad">🔄 rotating OpenRouter free models · resting: ${esc(b.orCooling.join(', '))}</span>`;
   } else if (b.ok === false) {
     stateLine = `<br><span style="color:#8a9aad">(last call failed, rules hold)</span>`;
   }
@@ -204,6 +206,12 @@ function renderBrain(b) {
     const paused = b.bl.pausedUntil && b.bl.pausedUntil > Date.now();
     extra += `<br><span style="color:#8a9aad">🔗 BazaarLink <b>${esc(b.bl.model || '')}</b> · ${b.bl.calls} calls ` +
       (paused ? `· ⏳ resting (${esc(b.bl.reason || '')})` : (b.bl.ok ? '· alive' : (b.bl.error ? `· last: ${esc(b.bl.error)}` : '· standby'))) +
+      `</span>`;
+  }
+  if (b.groq) {
+    const paused = b.groq.pausedUntil && b.groq.pausedUntil > Date.now();
+    extra += `<br><span style="color:#8a9aad">⚡ Groq <b>${esc(b.groq.model || '')}</b> · ${b.groq.calls} calls ` +
+      (paused ? `· ⏳ resting (${esc(b.groq.reason || '')})` : (b.groq.ok ? '· alive' : (b.groq.error ? `· last: ${esc(b.groq.error)}` : '· standby'))) +
       `</span>`;
   }
   bEl.innerHTML = `🧠 <b>${esc(b.model || 'brain')}</b>${stateLine}<br>` +

@@ -90,6 +90,13 @@ function petName() {
 
 /* ---- AI brain background loops (all fire-and-forget; sim never waits) ---- */
 
+// After boot/catch-up the sim may replay thousands of ticks at once; every
+// birth/tame/dusk inside them would fire a brain call. Suppress the noisy
+// garnish (flavor/personality) until the village settles — strategy, council,
+// talk and evolution are user-visible and stay live.
+let brainQuietUntil = Date.now() + 90000; // 90 s boot hush (catch-up replays extend it below)
+function brainQuiet() { return Date.now() < brainQuietUntil; }
+
 async function refillNames() { // keep a small pool of AI names ready for births/tames
   try {
     while (namePool.length < 4) {
@@ -117,7 +124,7 @@ function stateSummary() {
 }
 
 async function runStrategy() { // ~once per game-day: ask the AI to steer job priorities
-  if ((!brain.status.enabled && !brain.status.blEnabled) || strategyInflight) return;
+  if ((!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) || strategyInflight) return;
   strategyInflight = true;
   try {
     const res = await brain.strategize(stateSummary());
@@ -135,6 +142,7 @@ async function runStrategy() { // ~once per game-day: ask the AI to steer job pr
 }
 
 function garnish(kind, ctx) { // AI one-liner appended after the base log; never blocks
+  if (brainQuiet()) return; // boot/catch-up hush — coded log line already recorded
   brain.flavor(kind, ctx).then(f => { if (f) log('✨ ' + f); }).catch(() => {});
 }
 
@@ -152,7 +160,7 @@ function mkVillager(ageDays) {
     job: null, weapon: null, task: 'looking for work', cooldown: 0, grown: ageDays >= 1,
     trait: null,
   };
-  brain.personality().then(t => { v.trait = t; }); // async soul; arrives when it arrives
+  if (!brainQuiet()) brain.personality().then(t => { v.trait = t; }); // async soul; arrives when it arrives
   return v;
 }
 function mkTree() { const p = freeSpot(); return { id: S.nextId++, x: p.x, y: p.y, charges: rndi(3, 5) }; }
@@ -680,7 +688,7 @@ function handleTalk(ws, m) {
       || pick(S.villagers.filter(v => v.age >= DAY))
       || S.villagers[0];
     if (!to) { ws.send(JSON.stringify({ type: 'talk', ok: false })); return; }
-    if (!brain.status.enabled && !brain.status.blEnabled) {
+    if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) {
       log(`💬 You ask ${to.name}: “${text}”`);
       log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
       ws.send(JSON.stringify({ type: 'talk', ok: false }));
@@ -698,13 +706,15 @@ function handleTalk(ws, m) {
       rites: ((S.presence && S.presence.rites) || []).slice(-3).map(r => r.text),
     }, text).then(words => {
       if (words) log(`💬 ${to.name} answers: “${words}”`);
-      else if (!brain.status.enabled && !brain.status.blEnabled) log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
-      else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil
-        && brain.status.blPausedUntil && Date.now() < brain.status.blPausedUntil)
-        log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (Both brains resting — OpenRouter: ${brain.status.quotaReason || 'quota'}; BazaarLink: ${brain.status.blPauseReason || 'paused'}.)`);
-      else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (Brain resting — free-model daily limit, back at reset.)`);
+      else if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
+      else if ((brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil)
+        && (!brain.status.blEnabled || (brain.status.blPausedUntil && Date.now() < brain.status.blPausedUntil))
+        && (!brain.status.groqEnabled || (brain.status.groqPausedUntil && Date.now() < brain.status.groqPausedUntil)))
+        log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (All brains resting — OpenRouter: ${brain.status.quotaReason || 'no credits'}; BazaarLink: ${brain.status.blPauseReason || 'paused'}; Groq: ${brain.status.groqPauseReason || 'paused'}.)`);
+      else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (OpenRouter out of credits — rotating to paid lanes…)`);
       else if (brain.status.blPausedUntil && Date.now() < brain.status.blPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (BazaarLink lane resting: ${brain.status.blPauseReason || 'paused'}.)`);
-      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (The words didn't come: ${brain.status.lastError || brain.status.blLastError || 'AI call failed'}.)`);
+      else if (brain.status.groqPausedUntil && Date.now() < brain.status.groqPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (Groq lane resting: ${brain.status.groqPauseReason || 'paused'} — back within the hour or at UTC midnight.)`);
+      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (The words didn't come: ${brain.status.lastError || brain.status.blLastError || brain.status.groqLastError || 'AI call failed'}.)`);
     }).catch(() => {
       log(`💬 ${to.name} stares at you, then goes back to ${to.task}.`);
     });
@@ -718,17 +728,23 @@ function snapshot() {
     pop: S.villagers.length, cap: popCap(),
     wood: S.wood, stone: Math.floor(S.stone), food: Math.floor(S.food),
     spare: { ...S.spare }, huts: S.huts, hutPos: S.hutPos,
-    brain: (brain.status.enabled || brain.status.blEnabled) ? {
+    brain: (brain.status.enabled || brain.status.blEnabled || brain.status.groqEnabled) ? {
       note: S.brainNote, weights: S.brainWeights, day: S.brainDay,
       model: brain.status.strategyModel, ok: brain.status.lastStrategyOk,
       eco: S.eco || null, orders: S.orders || null,
       evo: evolver.evoStatus(),
       quotaPausedUntil: brain.status.quotaPausedUntil || 0,
       quotaReason: brain.status.quotaReason || null,
+      orCooling: (brain.orCoolingShort || (() => []))(),
       bl: brain.status.blEnabled ? {
         model: brain.status.blModel, ok: brain.status.blLastOk, calls: brain.status.blCalls,
         pausedUntil: brain.status.blPausedUntil || 0, reason: brain.status.blPauseReason || null,
         error: brain.status.blLastError || null,
+      } : null,
+      groq: brain.status.groqEnabled ? {
+        model: brain.status.groqModel, ok: brain.status.groqLastOk, calls: brain.status.groqCalls,
+        pausedUntil: brain.status.groqPausedUntil || 0, reason: brain.status.groqPauseReason || null,
+        error: brain.status.groqLastError || null,
       } : null,
     } : null,
     stats: { ...S.stats },
@@ -773,6 +789,7 @@ function load() {
   const missedMs = Date.now() - (raw.savedAt || Date.now());
   const missed = Math.min(MAX_CATCHUP, Math.floor(missedMs / (1000 / TPS)));
   pendingLogs = [];
+  if (missed > 200) brainQuietUntil = Date.now() + 90000; // big replay: hush garnish 90 s past boot
   for (let i = 0; i < missed; i++) tick();
   const offMins = Math.round(missedMs / 60000);
   pendingLogs = [];
@@ -899,7 +916,7 @@ function captainOrders() {
 }
 
 async function runCouncil() { // ecologist + captain, staggered so failures stay independent
-  if (!brain.status.enabled) return;
+  if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) return;
   try {
     const eco = await brain.ecologist({
       treesAlive: S.trees.filter(t => t.charges > 0).length, treesTotal: S.trees.length,
@@ -927,7 +944,7 @@ async function runCouncil() { // ecologist + captain, staggered so failures stay
 
 let evoTimer = null;
 function scheduleEvolution() {
-  if (!brain.status.enabled) return;
+  if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) return;
   clearTimeout(evoTimer);
   const run = () => {
     // skip while night combat is hot — evolve in calmer moments
@@ -948,8 +965,15 @@ function scheduleEvolution() {
 }
 
 load();
-if (brain.status.enabled || brain.status.blEnabled) { runStrategy(); refillNames(); runCouncil(); scheduleEvolution(); }
-else console.log('No AI keys (OPENROUTER_API_KEY / BAZAARLINK_API_KEY) — running on coded rules only.');
+if (brain.status.enabled || brain.status.blEnabled || brain.status.groqEnabled) {
+  runStrategy(); // ~1 call now
+  // stagger the rest so a fresh boot doesn't stampede one lane's rate limit:
+  // council (2 calls) after 30 s, name pool (up to 4 calls) after 90 s, evolution after 30 min
+  setTimeout(runCouncil, 30000);
+  setTimeout(refillNames, 90000);
+  scheduleEvolution();
+}
+else console.log('No AI keys (OPENROUTER_API_KEY / BAZAARLINK_API_KEY / GROQ_API_KEY) - running on coded rules only.');
 console.log(`Village simulation live: day ${dayNum()}, ${S.villagers.length} villagers.`);
 server.listen(PORT, () => console.log(`Watch at http://localhost:${PORT}`));
 const loop = setInterval(() => { tick(); broadcast(); }, 1000 / TPS);

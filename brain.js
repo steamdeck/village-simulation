@@ -29,6 +29,26 @@ const STRATEGY_MODEL = process.env.BRAIN_STRATEGY_MODEL || 'openrouter/free';
 const FALLBACK_MODEL = process.env.BRAIN_FALLBACK_MODEL || 'nvidia/nemotron-3.5-super-vl:free';
 const FLAVOR_MODEL = process.env.BRAIN_FLAVOR_MODEL || STRATEGY_MODEL;
 
+/* ---- OpenRouter rotation: the router is a dice roll, pinned models are the
+ * safety net. Live-probed 2026-12: :free pool = 11 variants, of which only 5
+ * are plain text-chat (the rest are audio/embed/rerank/decider endpoints, a
+ * toolcall-only model, or reasoning-mandatory 400s). Defaults below are those
+ * 5, heaviest weekly usage first. Override anytime:
+ *   BRAIN_OR_MODELS="model-a:free,model-b:free"
+ * Per-model cooldowns: a 429 parks ONLY that model (others still tried); the
+ * lane pauses only when router + every listed model are cooling. */
+const OR_MODELS = (process.env.BRAIN_OR_MODELS ||
+  'nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free,google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free')
+  .split(',').map(s => s.trim()).filter(Boolean);
+const orCooldownUntil = new Map(); // model -> timestamp; 429 rests that model only
+let orRotateAt = 0; // round-robin cursor across OR_MODELS
+function orModelCooling(m) {
+  const until = orCooldownUntil.get(m) || 0;
+  if (!until) return false;
+  if (Date.now() >= until) { orCooldownUntil.delete(m); return false; }
+  return true;
+}
+
 /* ---- second provider: BazaarLink (OpenAI-compatible). Optional.
  * Set BAZAARLINK_API_KEY to enable; BRAIN_BL_MODEL picks the model.
  * NOTE: keys with ZDR enabled can ONLY use models with zdr_available=true
@@ -38,6 +58,18 @@ const FLAVOR_MODEL = process.env.BRAIN_FLAVOR_MODEL || STRATEGY_MODEL;
 const BL_KEY = process.env.BAZAARLINK_API_KEY || '';
 const BL_MODEL = process.env.BRAIN_BL_MODEL || 'deepseek-v4.1-flash-1017';
 const BL_URL = (process.env.BAZAARLINK_BASE_URL || 'https://api.bazaarlink.ai/v1') + '/chat/completions';
+
+/* ---- third provider: Groq (OpenAI-compatible, fast). Optional.
+ * Set GROQ_API_KEY to enable; BRAIN_GROQ_MODEL picks the model.
+ * Free tier ≈ 1000 requests/day. Cheapest reasoning-capable models are
+ * openai/gpt-oss-20b and qwen/qwen3.8-27b — but the gpt-oss family spends most
+ * of a small max_tokens budget on hidden reasoning tokens (finish_reason
+ * length, empty message), so default is qwen3.8-27b: direct, in-character,
+ * ~150 ms. All sim prompts are tiny (40–800 tokens), so even 1000/day is
+ * far more than the village burns (~1 strategy/day + sparse talk). */
+const GROQ_KEY = process.env.GROQ_API_KEY || '';
+const GROQ_MODEL = process.env.BRAIN_GROQ_MODEL || 'qwen/qwen3.8-27b';
+const GROQ_URL = (process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1') + '/chat/completions';
 
 const status = {
   enabled: !!API_KEY,
@@ -50,15 +82,23 @@ const status = {
   blEnabled: !!BL_KEY, blModel: BL_MODEL,
   blCalls: 0, blFailures: 0, blLastError: null, blLastOk: false,
   blPausedUntil: 0, blPauseReason: null,
+  // Groq lane (same independence; daily request cap pauses it until next UTC day)
+  groqEnabled: !!GROQ_KEY, groqModel: GROQ_MODEL,
+  groqCalls: 0, groqFailures: 0, groqLastError: null, groqLastOk: false,
+  groqPausedUntil: 0, groqPauseReason: null,
 };
 
 function quotaPaused() {
-  if (!status.quotaPausedUntil) return false;
-  if (Date.now() >= status.quotaPausedUntil) {
-    status.quotaPausedUntil = 0; status.quotaReason = null; // reset hit: try again
-    return false;
+  // Lane rests only when there is nothing left to try: the 402 backstop (if
+  // set) AND the router AND every rotated model are all cooling. A single
+  // model's 429 merely rotates — it must not silence the lane.
+  if (status.quotaPausedUntil) {
+    if (Date.now() >= status.quotaPausedUntil) status.quotaPausedUntil = 0; // 402 recheck
+    else return true;
   }
-  return true;
+  if (!orModelCooling(STRATEGY_MODEL)) return false;
+  return OR_MODELS.every(orModelCooling) &&
+    (OR_MODELS.includes(FALLBACK_MODEL) || orModelCooling(FALLBACK_MODEL));
 }
 
 /* ---- persistent memory: the brain remembers across restarts ---- */
@@ -108,7 +148,7 @@ async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, tim
         messages: [{ role: 'user', content: userPrompt }],
       }),
     });
-    if (res.status === 429) { // quota exhausted: parse the reset, go quiet until then
+    if (res.status === 429) { // model-level rate limit: cool THIS model, keep rotating
       let resetMs = Date.now() + 3600000, hint = '';
       try {
         const ej = await res.json();
@@ -117,10 +157,10 @@ async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, tim
         if (headers['X-RateLimit-Reset']) resetMs = Number(headers['X-RateLimit-Reset']) || resetMs;
         else if (headers['Retry-After']) resetMs = Date.now() + Number(headers['Retry-After']) * 1000;
       } catch (_) { /* fall back to 1 h */ }
-      status.quotaPausedUntil = Math.min(resetMs, Date.now() + 24 * 3600000); // sanity cap
+      orCooldownUntil.set(model, Math.min(resetMs, Date.now() + 24 * 3600000)); // sanity cap
       status.quotaReason = String(hint).slice(0, 120) || 'daily free-model limit reached';
       status.failures++;
-      status.lastError = '429 quota — quiet until reset';
+      status.lastError = '429 on ' + model + ' — rotating';
       return null;
     }
     if (res.status === 402) { // credits/allowance exhausted: treat like 429 (quiet, retry later)
@@ -147,14 +187,27 @@ async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, tim
   }
 }
 
-/* Router first, pinned fallback second. Returns raw text or null. Also used
- * by evolver.js — exported below. */
+/* Router first, then round-robin rotation across OR_MODELS (skipping cooling
+ * ones). Only when the router AND every listed model fail does the lane yield
+ * to BazaarLink/Groq via chatSmart. Also used by evolver.js — exported below. */
 async function chatResilient(userPrompt, opts) {
   let text = await chat(STRATEGY_MODEL, userPrompt, { ...opts, trackModel: true });
   if (text) return { text, model: status.strategyModel, via: 'openrouter' };
   const prev = status.strategyModel;
-  text = await chat(FALLBACK_MODEL, userPrompt, opts);
-  if (text) { status.strategyModel = FALLBACK_MODEL; return { text, model: FALLBACK_MODEL, via: 'openrouter' }; }
+  // rotation: start where the last call left off, try each non-cooling model once
+  const order = [];
+  for (let i = 0; i < OR_MODELS.length; i++) order.push(OR_MODELS[(orRotateAt + i) % OR_MODELS.length]);
+  for (const m of order) {
+    orRotateAt = (orRotateAt + 1) % OR_MODELS.length;
+    if (m === STRATEGY_MODEL || orModelCooling(m)) continue; // router already tried / resting
+    text = await chat(m, userPrompt, opts);
+    if (text) { status.strategyModel = m; return { text, model: m, via: 'openrouter' }; }
+  }
+  // legacy single fallback, only if the admin pinned something outside the list
+  if (!OR_MODELS.includes(FALLBACK_MODEL) && !orModelCooling(FALLBACK_MODEL)) {
+    text = await chat(FALLBACK_MODEL, userPrompt, opts);
+    if (text) { status.strategyModel = FALLBACK_MODEL; return { text, model: FALLBACK_MODEL, via: 'openrouter' }; }
+  }
   status.strategyModel = prev;
   return { text: null, model: null, via: null };
 }
@@ -209,14 +262,87 @@ async function chatBL(userPrompt, { maxTokens = 800, temperature = 0.7, timeoutM
   }
 }
 
-/* Smart entry: OpenRouter free lane first, BazaarLink paid-pennies lane second.
- * Every brain function should call this instead of chatResilient directly. */
+/* Smart entry: OpenRouter free lane first, BazaarLink paid-pennies lane second,
+ * Groq fast lane third (1000 req/day free tier). Every brain function should
+ * call this instead of chatResilient directly. */
 async function chatSmart(userPrompt, opts) {
   const r = await chatResilient(userPrompt, opts);
   if (r.text) return r;
   const blText = await chatBL(userPrompt, opts);
   if (blText) return { text: blText, model: BL_MODEL, via: 'bazaarlink' };
+  const groqText = await chatGroq(userPrompt, opts);
+  if (groqText) return { text: groqText, model: GROQ_MODEL, via: 'groq' };
   return { text: null, model: null, via: null };
+}
+
+/* ---- Groq lane: same best-effort contract, fully independent state.
+ * Groq sends OpenAI-style 429s with retry-after on rate limits and a daily
+ * request cap on the free tier — both park the lane without touching others. ---- */
+function groqPaused() {
+  if (!status.groqPausedUntil) return false;
+  if (Date.now() >= status.groqPausedUntil) {
+    status.groqPausedUntil = 0; status.groqPauseReason = null;
+    return false;
+  }
+  return true;
+}
+
+async function chatGroq(userPrompt, { maxTokens = 800, temperature = 0.7, timeoutMs = 25000 } = {}) {
+  if (!GROQ_KEY) return null;
+  if (groqPaused()) return null;
+  status.groqCalls++;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(GROQ_URL, {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Authorization': 'Bearer ' + GROQ_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: GROQ_MODEL, max_tokens: maxTokens, temperature, messages: [{ role: 'user', content: userPrompt }] }),
+    });
+    if (res.status === 429) {
+      // rate or daily-cap hit: honor retry-after header when given, then the
+      // message's "try again in Xs" hint, else rest 1 h (per-minute buckets
+      // clear fast; the header usually says seconds).
+      let hint = '', waitMs = 3600000;
+      const ra = res.headers && res.headers.get ? res.headers.get('retry-after') : null;
+      if (ra && !isNaN(Number(ra))) waitMs = Math.min(24 * 3600000, Number(ra) * 1000 + 5000);
+      try {
+        const ej = await res.json();
+        hint = ((ej || {}).error || {}).message || '';
+        const m = /try again in ([\d.]+)s/i.exec(hint);
+        if (m && (!ra || isNaN(Number(ra)))) waitMs = Math.min(24 * 3600000, Math.ceil(parseFloat(m[1]) * 1000) + 5000);
+      } catch (_) { /* generic */ }
+      status.groqPausedUntil = Date.now() + waitMs;
+      status.groqPauseReason = String(hint).slice(0, 120) || 'HTTP 429 — lane resting';
+      status.groqFailures++;
+      status.groqLastError = '429 — lane resting';
+      status.groqLastOk = false;
+      return null;
+    }
+    if (res.status === 402 || res.status === 503) {
+      let hint = '';
+      try { hint = ((await res.json()).error || {}).message || ''; } catch (_) { /* generic */ }
+      status.groqPausedUntil = Date.now() + 3600000;
+      status.groqPauseReason = String(hint).slice(0, 120) || ('HTTP ' + res.status + ' — lane resting');
+      status.groqFailures++;
+      status.groqLastError = res.status + ' — lane resting 1h';
+      status.groqLastOk = false;
+      return null;
+    }
+    const j = await res.json();
+    if (j.error) throw new Error((j.error.code ? j.error.code + ' ' : '') + (j.error.message || 'unknown').slice(0, 120));
+    const text = (((j.choices || [])[0] || {}).message || {}).content || '';
+    if (!text.trim()) throw new Error('empty response' + (j.model ? ' from ' + j.model : ''));
+    status.groqLastOk = true; status.groqLastError = null;
+    return text.trim();
+  } catch (e) {
+    status.groqFailures++;
+    status.groqLastError = String(e.message || e).slice(0, 120);
+    status.groqLastOk = false;
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function extractJson(text) {
@@ -255,7 +381,7 @@ function defaultWeights() {
 
 /* ---- 1. Strategist: called ~once per game-day (or on demand). ---- */
 async function strategize(summary) {
-  if (!status.enabled && !status.blEnabled) return null;
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
   const t0 = Date.now();
   const prompt =
     `You are the guiding spirit (Mayor) of a tiny village simulation. Reply with ONLY compact JSON, no other text.\n` +
@@ -292,7 +418,7 @@ const FALLBACK_TRAITS = ['cheerful and humming while working', 'quiet and watchf
   'gruff but dependable', 'curious about every animal', 'brave to the point of foolishness', 'gentle-handed with tools'];
 
 async function personality() {
-  if ((!status.enabled && !status.blEnabled) || Math.random() < 0.5) return pickFallbackTrait();
+  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || Math.random() < 0.5) return pickFallbackTrait();
   const { text } = await chatSmart(
     'Give one villager in a tiny medieval forest village (no money, no electricity, no modern things) a personality: 3-6 words, no name, no quotes, just the trait. Example: "brave, sings while chopping".',
     { maxTokens: 60, temperature: 0.9, timeoutMs: 15000 });
@@ -314,7 +440,7 @@ function validName(s) {
 }
 
 async function brainName(kind, takenCount) {
-  if (!status.enabled && !status.blEnabled) return null;
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
   const { text } = await chatSmart(
     `Name a newborn ${kind === 'pet' ? 'pet animal' : 'baby villager'} in a cozy medieval village sim. ` +
     `Reply with ONLY the name (1 word, fantasy but pronounceable). ${takenCount} names are already taken, so make it unusual.`,
@@ -324,7 +450,7 @@ async function brainName(kind, takenCount) {
 
 /* ---- 4. Flavor: one-line garnish appended to log events. ---- */
 async function flavor(kind, ctx) {
-  if (!status.enabled && !status.blEnabled) return null;
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
   const prompts = {
     birth: `A baby named ${ctx} was just born in a tiny village sim. Write one warm 10-word line celebrating it. No quotes.`,
     kill: `${ctx} just slew a night monster defending a tiny village. Write one heroic 10-word line. No quotes.`,
@@ -343,7 +469,7 @@ async function flavor(kind, ctx) {
 /* ---- 5. The Addressing: when awareness reaches stage 4, one villager speaks
  * directly to the watcher. Short, eerie, warm — never breaking the world. ---- */
 async function addressYou({ name, trait, day, pop, deaths, rites }) {
-  if (!status.enabled && !status.blEnabled) return null;
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
   const { text } = await chatSmart(
     `You are ${name}, a villager in a tiny medieval forest village (no modern things). ` +
     `Trait: ${trait || 'quiet and watchful'}. It is day ${day}; ${pop} villagers remain; ${deaths} have died. ` +
@@ -360,7 +486,7 @@ async function addressYou({ name, trait, day, pop, deaths, rites }) {
  * In character, medieval, short. At awareness ≥2 the villager knows what the
  * Watcher is; below that, they're baffled but kind. ---- */
 async function converse(who, question) {
-  if (!status.enabled && !status.blEnabled) return null;
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
   const knows = (who.aware || 0) >= 2;
   const { text } = await chatSmart(
     `You are ${who.name}, a villager in a tiny medieval forest village (no modern things, no electricity, ` +
@@ -384,7 +510,7 @@ async function converse(who, question) {
 const COUNCIL = { ecologist: true, captain: true, architect: true };
 
 async function ecologist(summary) { // watches forests, herds, quarries
-  if ((!status.enabled && !status.blEnabled) || !COUNCIL.ecologist) return null;
+  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || !COUNCIL.ecologist) return null;
   const { text } = await chatSmart(
     `You are the Ecologist spirit of a village sim. Reply ONLY compact JSON.\n` +
     `Trees alive ${summary.treesAlive}/${summary.treesTotal}, rocks ${summary.rocksAlive}/${summary.rocksTotal}, ` +
@@ -403,7 +529,7 @@ async function ecologist(summary) { // watches forests, herds, quarries
 }
 
 async function captain(summary) { // night defense: who fights, who hides
-  if ((!status.enabled && !status.blEnabled) || !COUNCIL.captain) return null;
+  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || !COUNCIL.captain) return null;
   const { text } = await chatSmart(
     `You are the Captain of the night guard in a village sim. Reply ONLY compact JSON.\n` +
     `Night ${summary.night ? 'YES' : 'no'}, monsters near camp ${summary.monsters}, ` +
@@ -424,7 +550,7 @@ async function captain(summary) { // night defense: who fights, who hides
 }
 
 async function architect(summary, evoHistory) { // proposes NEW features for the evolver
-  if ((!status.enabled && !status.blEnabled) || !COUNCIL.architect) return null;
+  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || !COUNCIL.architect) return null;
   const recent = (evoHistory || []).slice(-5).map(e => `- #${e.id} ${e.title} (${e.status})`).join('\n') || 'none yet';
   const { text } = await chatSmart(
     `You are the Architect spirit of a self-improving village sim (Node.js, one server.js, plain SVG viewer). ` +
@@ -445,8 +571,22 @@ async function architect(summary, evoHistory) { // proposes NEW features for the
   };
 }
 
+/* Short names of currently-cooling OpenRouter models, for the viewer panel.
+ * e.g. ["nemotron-3-ultra", "gemma-4-31b"] instead of full IDs. */
+function orCoolingShort() {
+  const out = [];
+  const short = id => id === STRATEGY_MODEL ? 'router' : String(id).split('/').pop().replace(/:free$/, '').slice(0, 28);
+  for (const m of [STRATEGY_MODEL, ...OR_MODELS, FALLBACK_MODEL]) {
+    if (orModelCooling(m)) {
+      const s = short(m);
+      if (!out.includes(s)) out.push(s);
+    }
+  }
+  return out;
+}
+
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
-  memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatBL, chatSmart, COUNCIL,
-  addressYou, converse,
+  memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatBL, chatGroq, chatSmart, COUNCIL,
+  addressYou, converse, orCoolingShort, OR_MODELS,
 };
