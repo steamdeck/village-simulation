@@ -664,6 +664,12 @@ function handleTalk(ws, m) {
       || pick(S.villagers.filter(v => v.age >= DAY))
       || S.villagers[0];
     if (!to) { ws.send(JSON.stringify({ type: 'talk', ok: false })); return; }
+    if (!brain.status.enabled) {
+      log(`💬 You ask ${to.name}: “${text}”`);
+      log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
+      ws.send(JSON.stringify({ type: 'talk', ok: false }));
+      return; // don't burn cooldowns on a brain that can never answer
+    }
     ws._talkAt = now; lastTalkAt = now;
     if (S.presence) S.presence.talks = (S.presence.talks || 0) + 1;
     log(`💬 You ask ${to.name}: “${text}”`);
@@ -673,10 +679,12 @@ function handleTalk(ws, m) {
       day: dayNum(), night: S.night, pop: S.villagers.length,
       food: Math.floor(S.food), deaths: S.stats.deaths,
       aware: awarenessStage(),
-      rites: (S.presence.rites || []).slice(-3).map(r => r.text),
+      rites: ((S.presence && S.presence.rites) || []).slice(-3).map(r => r.text),
     }, text).then(words => {
       if (words) log(`💬 ${to.name} answers: “${words}”`);
-      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}.`);
+      else if (!brain.status.enabled) log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
+      else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (Brain resting — free-model daily limit, back at reset.)`);
+      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (The words didn't come: ${brain.status.lastError || 'AI call failed'}.)`);
     }).catch(() => {
       log(`💬 ${to.name} stares at you, then goes back to ${to.task}.`);
     });
