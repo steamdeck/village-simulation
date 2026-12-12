@@ -177,7 +177,7 @@ function freshWorld() {
 }
 
 function freshPresence() {
-  return { views: 0, totalTicks: 0, gazes: 0, vigils: 0, addresses: 0, rites: [], stageLogged: 0 };
+  return { views: 0, totalTicks: 0, watchSec: 0, lastBeat: 0, gazes: 0, vigils: 0, addresses: 0, rites: [], stageLogged: 0 };
 }
 function newGame() {
   S = {
@@ -216,8 +216,16 @@ function awarenessStage() { // 👁 0 unaware → 1 noticed → 2 rites → 3 vi
   if (p.vigils >= 3) return 4;
   if (p.vigils >= 1) return 3;
   if (p.rites.length >= 3) return 2;
-  if (p.totalTicks >= 36000) return 1; // ~2 h of being watched
+  if ((p.watchSec || 0) >= 40 * 60) return 1; // ~40 min of genuine watching
   return 0;
+}
+
+// Real watch-time: heartbeats arrive ~every 10 s; only count gaps under 60 s
+// (closed tab / asleep laptop accrues nothing — the village knows absence too).
+function accrueWatch(p) {
+  const now = Date.now();
+  if (p.lastBeat && now - p.lastBeat < 60000) p.watchSec = (p.watchSec || 0) + Math.min(60, Math.round((now - p.lastBeat) / 1000));
+  p.lastBeat = now;
 }
 
 function riteName(kind) {
@@ -235,6 +243,7 @@ function presenceTick(kind, label) {
   const p = S.presence || (S.presence = freshPresence());
   if (kind === 'tick') {
     p.totalTicks++;
+    accrueWatch(p);
     const st = awarenessStage();
     // Stage 1: the village notices it's being watched.
     if (st >= 1 && p.stageLogged < 1) {
@@ -242,6 +251,13 @@ function presenceTick(kind, label) {
       log('👁 Lately the villagers pause in their work and glance upward — at nothing. Or at you.');
       brain.remember('The village became aware it is being watched.', 'awareness');
       return 'noticed';
+    }
+    // Stage 0→1 bridge: rare uneasy glances BEFORE the village understands.
+    // Each one is felt immediately; the third wakes stage 2's rites directly.
+    if (st === 0 && p.watchSec > 300 && Math.random() < 0.02 && S.villagers.some(v => v.age >= DAY)) {
+      p.gazes++;
+      const v = pick(S.villagers.filter(v => v.age >= DAY));
+      return { gaze: v ? v.id : null, uneasy: true };
     }
     // Stage 1+: the noticed stare — a villager drops work, stands motionless
     // facing you for a minute. Each stare becomes a rite; 3 rites wake stage 2.
@@ -252,9 +268,9 @@ function presenceTick(kind, label) {
     }
     return null;
   }
-  // Event-driven rites: stare (stage≥1), vigil (dawn after a watched night), address (stage 4).
+  // Event-driven rites: stare (any stage — witnessed starings wake stage 2), vigil, address.
   const st = awarenessStage();
-  if (kind === 'stare' && st >= 1 && p.rites.filter(r => r.kind === 'stare').length < 12) {
+  if (kind === 'stare' && p.rites.filter(r => r.kind === 'stare').length < 12) {
     const name = riteName('stare');
     p.rites.push({ kind, day: dayNum(), text: label || name });
     if (p.rites.length >= 3 && p.stageLogged < 2) {
@@ -721,6 +737,7 @@ function snapshot() {
     presence: S.presence ? {
       views: S.presence.views, gazes: S.presence.gazes, vigils: S.presence.vigils,
       addresses: S.presence.addresses, rites: S.presence.rites.slice(-6),
+      watchSec: S.presence.watchSec || 0,
     } : null,
     villagers: S.villagers.map(v => ({
       id: v.id, name: v.name, x: Math.round(v.x), y: Math.round(v.y),
@@ -808,12 +825,15 @@ wss.on('connection', ws => {
       if (S.night) S.presenceTicksWatchedNight = (S.presenceTicksWatchedNight || 0) + 1;
       // The viewer's open eye rests on a specific villager (sent with each heartbeat).
       if (typeof m.stare === 'number') staredAt.add(m.stare);
-      if (out && out.gaze && awarenessStage() >= 1) {
+      if (out && out.gaze) {
         const v = S.villagers.find(v => v.id === out.gaze);
         if (v && v.age >= DAY) {
           v.job = null;
           v.gazeUntil = S.t + 300; // one full minute, motionless, facing you
-          markPresence('stare');
+          if (out.uneasy) {
+            markPresence('stare'); // counts toward the 3 rites that wake stage 2
+            if (Math.random() < 0.3) log(`👁 ${v.name} stopped mid-step and stared at the sky for a long moment, then shook it off.`);
+          } else markPresence('stare');
           ws.send(JSON.stringify({ type: 'gaze', id: v.id, name: v.name }));
         }
       }

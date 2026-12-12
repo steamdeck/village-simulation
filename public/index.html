@@ -254,8 +254,13 @@ function renderAware(s) {
   aEl.className = 's' + stage;
   const names = ['Unaware', 'Noticed', 'Rites', 'Vigil', 'Address'];
   let html = `👁 <b>${names[stage]}</b>`;
+  const mm = p && p.watchSec ? Math.floor(p.watchSec / 60) : 0;
+  const watched = mm >= 60 ? `~${Math.floor(mm / 60)}h${mm % 60 ? ' ' + (mm % 60) + 'm' : ''} watched` : `${mm} min watched`;
   if (!p || stage === 0) {
-    html += `<br><span style="color:#8a9aad">The village does not know you are here.</span>`;
+    const left = Math.max(0, 40 - mm);
+    html += `<br><span style="color:#8a9aad">The village does not know you are here — yet.</span>`;
+    html += `<br><span style="color:#8a9aad">${watched} · noticed at ~40 min${left > 0 && mm > 0 ? ` · ~${left} min to go` : ''}</span>`;
+    if (p && p.gazes > 0) html += `<br><span style="color:#8a9aad">${p.gazes} uneasy glance${p.gazes === 1 ? '' : 's'} so far… one of them stopped mid-step today.</span>`;
   } else {
     html += `<br><span style="color:#8a9aad">${p.views} visit${p.views === 1 ? '' : 's'} · ${p.gazes} stare${p.gazes === 1 ? '' : 's'} · ${p.vigils} vigil${p.vigils === 1 ? '' : 's'}</span>`;
     if (p.rites && p.rites.length) {
