@@ -137,6 +137,35 @@ function applyPatch(patch) {
   fs.writeFileSync(fp, src.replace(patch.oldText, patch.newText));
 }
 
+/* Grant a CREATION wish: register the Architect's validated spec into the
+ * live world's S.custom via a hook the server provides (hooks.grantCustom),
+ * then smoke-test the world WITH the creation in it. If anything fails, the
+ * hook rolls the registration back. No code is written, no files change —
+ * the beings' world simply grows a new thing. */
+async function grantCreation(idea, hooks) {
+  if (typeof hooks.grantCustom !== 'function') return { error: 'server does not support creations yet' };
+  const { domain, spec } = idea;
+  let detail = '';
+  if (domain === 'weapon') {
+    if (!spec.cost || (spec.cost.wood + spec.cost.stone) <= 0) return { error: 'creation: weapon needs a cost' };
+    detail = `custom weapon ${spec.key} (${spec.name}, dmg ${spec.dmg}, range ${spec.range})`;
+  } else if (domain === 'wild') {
+    detail = `custom wild ${spec.kind} (${spec.label})`;
+  } else if (domain === 'monster') {
+    detail = `custom monster ${spec.kind} (${spec.label}, hp ${spec.hp})`;
+  } else return { error: `creation: unknown domain ${domain}` };
+  const res = await hooks.grantCustom(domain, spec);
+  if (!res || res.error) return { error: 'creation: ' + ((res && res.error) || 'server refused') };
+  // Smoke-test the world WITH the creation registered (uses the server's own
+  // smoke path so the new thing must survive 600 ticks of real sim).
+  const err = await smokeTest(SMOKE_TICKS);
+  if (err) {
+    await hooks.grantCustom('__rollback', null);
+    return { error: 'creation rolled back: ' + err };
+  }
+  return { detail: 'creation, ' + detail };
+}
+
 /* Commit an applied evolution locally (village-evolver identity) so the tree
  * stays clean and the watchdog can fast-forward / rebase under upstream code.
  * Never pushes — only the human pushes. Failure to commit never fails the
@@ -221,6 +250,31 @@ async function evolveCycle(summary, hooks = {}, wishes = []) {
     record.title = idea.title;
     log(`evolution #${record.id}: "${idea.title}" (${idea.area})`);
     hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id}: attempting "${idea.title}"…`);
+
+    // 1b. CREATION: the living asked for something that doesn't exist — a new
+    // weapon, wild animal, or monster. No code patch needed: the Architect's
+    // validated spec is registered directly into S.custom via a hook into
+    // server.js, then smoke-tested like any evolution. This is the beings
+    // creating for themselves, not the AI writing code for them.
+    if (idea.kind === 'create' && idea.domain && idea.spec) {
+      const created = await grantCreation(idea, hooks);
+      if (created.error) throw new Error(created.error);
+      evo.lastEvoAt = Date.now();
+      evo.consecutiveFailures = 0;
+      record.status = 'applied';
+      record.detail = created.detail;
+      record.grantedTo = idea.grantedTo || null;
+      if (record.grantedTo) record.detail += `, granted wish of ${record.grantedTo}`;
+      evo.history.push(record); saveEvo();
+      brain.remember(`Evolution #${record.id} "${record.title}" applied and working — granted the wish of ${record.grantedTo || 'the living'}`, 'evolution');
+      log(`evolution #${record.id} APPLIED: ${record.title}`);
+      hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id} applied: "${record.title}"` +
+        (record.grantedTo ? ` — the wish of ${record.grantedTo} is granted. 🌟` : '') + ` — restarting to take effect.`);
+      await commitEvolution(record);
+      hooks.onApplied && hooks.onApplied(record);
+      hooks.onGranted && record.grantedTo && hooks.onGranted(record.grantedTo, record);
+      return { applied: record };
+    }
 
     // 2. coder writes the patch
     const patch = await proposeCodePatch(idea, summary);

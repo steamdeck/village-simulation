@@ -24,11 +24,31 @@ const LOG_SEND = 200;          // entries sent to a newly connected viewer
 const W = 800, H = 500;
 const HOME = { x: 400, y: 250 };
 
-const WEAPONS = {
+/* Registries the living can EXTEND by wishing (never hardcoded to grow):
+ * new weapons (craft/tame-fight), new wild kinds, new monster kinds arrive
+ * through granted wishes and live in S.custom — old saves load fine because
+ * every lookup falls back to the base tables. */
+const BASE_WEAPONS = {
   spear:  { dmg: 10, range: 16, breakP: 0.04, label: 'spear' },
   stones: { dmg: 5,  range: 70, breakP: 0.06, label: 'throwing stones' },
   torch:  { dmg: 8,  range: 14, breakP: 0.08, label: 'fire torch' },
 };
+function WEAPONS() { return { ...BASE_WEAPONS, ...((S && S.custom && S.custom.weapons) || {}) }; }
+function weaponDef(key) { return WEAPONS()[key] || null; }
+function spareCount() { const sp = (S && S.spare) || {}; return Object.values(sp).reduce((a, b) => a + (b || 0), 0); }
+function takeSpare() { // villagers grab whatever exists; new kinds flow automatically
+  const sp = S.spare;
+  let best = null, bestN = 0;
+  for (const k of Object.keys(sp)) { if ((sp[k] || 0) > bestN) { bestN = sp[k]; best = k; } }
+  // tie-break toward weapons first so exotic wishes don't starve the guard
+  if (!best) return null;
+  const order = ['spear', 'stones', 'torch'];
+  let pick2 = best;
+  for (const k of order) { if ((sp[k] || 0) >= bestN && bestN > 0) { pick2 = k; break; } }
+  return pick2;
+}
+function wildKinds() { return ['deer', 'boar', 'rabbit', 'goat', ...(((S && S.custom && S.custom.wild) || []).map(w => w.kind))]; }
+function monsterKinds() { return ['shadow wolf', 'night goblin', 'bog ghoul', ...(((S && S.custom && S.custom.monsters) || []).map(m => m.kind))]; }
 
 const PERSON_NAMES = ['Ash','Bram','Cora','Dain','Elsa','Finn','Greta','Hugo','Ivy','Joren','Kira','Liam','Mira','Nils','Odette','Petra','Quinn','Rosa','Stefan','Tilda','Ulric','Vera','Wren','Xander','Yara','Zeke','Alba','Birgit','Casper','Dora','Emil','Freya','Gus','Hilda','Ivan','Juna','Kaspar','Lena','Moss','Nora'];
 const PET_NAMES = ['Pip','Nib','Taffy','Bramble','Clover','Doodle','Flint','Maple','Nugget','Pepper','Rusty','Socks'];
@@ -165,16 +185,16 @@ function mkVillager(ageDays) {
 }
 function mkTree() { const p = freeSpot(); return { id: S.nextId++, x: p.x, y: p.y, charges: rndi(3, 5) }; }
 function mkRock() { const p = freeSpot(); return { id: S.nextId++, x: p.x, y: p.y, charges: rndi(4, 7) }; }
-function mkWild() { const p = freeSpot(); return { id: S.nextId++, kind: pick(WILD_KINDS), x: p.x, y: p.y, tx: p.x, ty: p.y, retarget: 0 }; }
+function mkWild() { const p = freeSpot(); return { id: S.nextId++, kind: pick(wildKinds()), x: p.x, y: p.y, tx: p.x, ty: p.y, retarget: 0 }; }
 function mkPet(x, y) {
-  return { id: S.nextId++, name: petName(), kind: pick(WILD_KINDS), x, y, tx: x, ty: y, retarget: 0 };
+  return { id: S.nextId++, name: petName(), kind: pick(wildKinds()), x, y, tx: x, ty: y, retarget: 0 };
 }
 function mkMonster() {
   const side = rndi(0, 3);
   const p = side === 0 ? { x: 10, y: rnd(0, H) } : side === 1 ? { x: W - 10, y: rnd(0, H) }
     : side === 2 ? { x: rnd(0, W), y: 10 } : { x: rnd(0, W), y: H - 10 };
   const hp = Math.min(40, 14 + 0.7 * dayNum());
-  return { id: S.nextId++, kind: pick(MONSTER_KINDS), x: p.x, y: p.y, hp, maxhp: hp, cooldown: 0 };
+  return { id: S.nextId++, kind: pick(monsterKinds()), x: p.x, y: p.y, hp, maxhp: hp, cooldown: 0 };
 }
 
 function freshWorld() {
@@ -195,6 +215,7 @@ function newGame() {
     brainWeights: null, brainNote: null, brainDay: 0,
     eco: null, orders: null, // council outputs; null = coded defaults
     wishes: [], lastWishAt: 0, // the living's asks; the Architect may grant them in code
+    custom: { weapons: {}, wild: [], monsters: [] }, // granted creations: the living expanding their own world
     presence: freshPresence(), // 👁 what the village knows about YOU (survives collapse)
     villagers: [], trees: [], rocks: [], wild: [], pets: [], monsters: [],
     usedNames: new Set(), logs: [],
@@ -308,6 +329,97 @@ function markPresence(kind = 'tick', label = '') { // viewer heartbeats call thi
   try { return presenceTick(kind, label); } catch (_) { return null; }
 }
 
+/* ---------------- free will: every living thing has drives (0-100) + mood ----
+ * This is the emancipation core. Nothing below tells a being WHAT to do;
+ * drives are needs that rise over time (hunger, loneliness, weariness, fear,
+ * curiosity), mood is a drifting emotional tone, and the CHOICE of action
+ * comes from the AI (instinct) when keys allow — otherwise from weighted
+ * self-interest over the drives. The scheduler still decides WHEN a being
+ * acts (ticks are physics), but WHAT it wants is its own.
+ *
+ * Free-will budget (env-tunable): most ticks are still cheap and coded;
+ * only a slice of beings per tick ask the AI, staggered. When the brain is
+ * off, drives alone steer — never random, always self-interested.
+ * FREEWILL_CHANCE: probability per being per tick of an AI instinct call
+ *   (default 0.002 ≈ each villager asks ~once per 100 ticks ≈ every 20 s).
+ * FREEWILL=off: drives still steer, AI instinct never consulted. */
+function freshDrives() {
+  return { hunger: rnd(0, 40), lonely: rnd(0, 40), weary: rnd(0, 30), fear: 0, curious: rnd(20, 60) };
+}
+function ensureSoul(e) { // every living thing gets drives + mood, old saves included
+  if (!e.drives) e.drives = freshDrives();
+  if (e.mood === undefined || e.mood === null) e.mood = 'calm';
+  return e;
+}
+function driftDrives(e, dt) { // needs rise with time; satisfaction lowers them (see actOut)
+  const d = ensureSoul(e).drives;
+  d.hunger = clamp(d.hunger + dt * 0.06, 0, 100);
+  d.weary = clamp(d.weary + dt * 0.04, 0, 100);
+  d.lonely = clamp(d.lonely + dt * 0.02, 0, 100);
+  d.curious = clamp(d.curious + dt * 0.015, 0, 100);
+  d.fear = clamp(d.fear - dt * 0.05, 0, 100); // fear fades unless refreshed
+}
+function freewillOn() {
+  return process.env.FREEWILL !== 'off' &&
+    (brain.status.enabled || brain.status.blEnabled || brain.status.groqEnabled);
+}
+// The body's vocabulary: every urge the AI (or drives) can produce maps here.
+// Returns { task, move, social } — move is an optional {x,y} wander target,
+// social an optional { kind } the tick handlers interpret loosely.
+function interpretUrge(e, urge, kind) {
+  const u = (urge || '').toLowerCase();
+  const home = () => ({ x: HOME.x + rnd(-50, 50), y: HOME.y + rnd(-50, 50) });
+  const forest = () => { const p = freeSpot(); return { x: p.x, y: p.y }; };
+  if (/rest|sleep|nap|sit|lie|doze|dream/.test(u)) return { task: kind === 'villager' ? 'resting by the fire' : 'dozing in the sun', move: home(), rest: true };
+  if (/eat|food|hungry|meal|feast|snack|berries|berry/.test(u)) return { task: 'eating something tasty', move: home(), feast: true };
+  if (/friend|talk|chat|story|stories|sing|song|dance|laugh|play|game|visit|company/.test(u)) return { task: 'seeking company', move: home(), social: 'gather' };
+  if (/alone|quiet|think|solitude|peace|away/.test(u)) return { task: 'wandering off alone', move: forest(), social: 'alone' };
+  if (/explore|wander|walk|adventure|see|forest|far|roam|stroll/.test(u)) return { task: 'wandering where the feet go', move: forest() };
+  if (/child|baby|kid|young|play/.test(u)) return { task: 'playing with the little ones', move: home(), social: 'play' };
+  if (/tend|garden|pet|animal|feed|care|help|heal|comfort|hold|hug/.test(u)) return { task: 'tending someone gently', move: home(), social: 'tend' };
+  if (/mourn|grieve|remember|miss|dead|grave|loss|sad/.test(u)) return { task: 'quietly mourning', move: home(), social: 'mourn' };
+  if (/celebrat|rejoice|thank|happy|joy|feast/.test(u)) return { task: 'celebrating being alive', move: home(), social: 'celebrate' };
+  if (/hide|safe|shelter|scared|afraid|run|fear/.test(u)) return { task: 'hiding somewhere safe', move: home(), social: 'hide' };
+  if (/watch|sky|stare|look|wonder|watcher|dream/.test(u)) return { task: 'watching the sky, wondering', move: home(), social: 'wonder' };
+  return { task: urge.slice(0, 60), move: Math.random() < 0.5 ? home() : forest(), social: 'free' };
+}
+// When the AI is silent, drives vote: the strongest need names its own urge.
+function driveUrge(e, kind) {
+  const d = ensureSoul(e).drives;
+  const votes = [
+    ['resting a while', d.weary, 'weary'], ['finding something to eat', d.hunger, 'restless'],
+    ['seeking company', d.lonely, 'restless'], ['seeing what is over there', d.curious, 'curious'],
+  ];
+  if (kind === 'monster') votes.push(['hunting the warm beating hearts', 20 + d.hunger * 0.9, 'restless']);
+  if (kind === 'animal') votes.push(['grazing where it smells greenest', 15 + d.hunger * 0.8, 'calm']);
+  votes.sort((a, b) => b[1] - a[1]);
+  return { urge: votes[0][0], tone: votes[0][2] };
+}
+// The moment of choice. Called sparingly (FREEWILL_CHANCE) so quota survives:
+// asks the AI what this being feels like doing; falls back to driveUrge.
+// The result is stored on the being (wont + wontTone) AND spoken when it is
+// vivid (the village hears its own heart). Never throws, never blocks.
+async function askInstinct(e, kind, name, desc, situation) {
+  try {
+    if (!freewillOn() || Math.random() >= parseFloat(process.env.FREEWILL_CHANCE || '0.002')) return false;
+    const r = await brain.instinct({ name, desc, situation });
+    const pick2 = r || driveUrge(e, kind);
+    e.wont = pick2.urge; e.wontTone = pick2.tone; e.mood = pick2.tone;
+    const d = ensureSoul(e).drives;
+    if (/compan|friend|talk|play|tend|celebrat|mourn/.test(pick2.urge)) d.lonely = Math.max(0, d.lonely - 30);
+    if (/rest|sleep|doze/.test(pick2.urge)) d.weary = Math.max(0, d.weary - 30);
+    if (/eat|feast|food/.test(pick2.urge)) d.hunger = Math.max(0, d.hunger - 40);
+    if (/explor|wander|see|roam/.test(pick2.urge)) d.curious = Math.max(0, d.curious - 30);
+    if (r && Math.random() < 0.25 && !brainQuiet()) {
+      const voice = kind === 'villager' ? `💭 ${name}: “${pick2.urge}.”`
+        : kind === 'pet' ? `💭 ${name} the ${e.kind || 'pet'} seems to want: “${pick2.urge}.”`
+        : `💭 A wild ${e.kind || 'creature'} stirs, wanting: “${pick2.urge}.”`;
+      log(voice);
+    }
+    return true;
+  } catch (_) { return false; }
+}
+
 /* ---------------- jobs (daytime) ---------------- */
 function nearest(list, p) {
   let best = null, bd = 1e9;
@@ -324,15 +436,13 @@ function chooseJob(v) {
     opts.push(['hunt', Math.max(W8.hunt, S.food < 10 + pop * 2 ? 3 : 0)]);
     opts.push(['wood', Math.max(W8.wood, 0.5)], ['stone', Math.max(W8.stone, 0.5)]);
     opts.push(['tame', S.pets.length < 4 ? Math.max(W8.tame, 0) : 0]);
-    const spareN = S.spare.spear + S.spare.stones + S.spare.torch;
-    opts.push(['craft', spareN < 3 ? Math.max(W8.craft, 1) : 0]);
+    opts.push(['craft', spareCount() < 3 ? Math.max(W8.craft, 1) : 0]);
     opts.push(['build', Math.max(W8.build, pop >= cap() - 1 ? 3 : 0)]);
   } else {
     if (S.food < 10 + pop * 2) { opts.push(['hunt', 5], ['wood', 2], ['stone', 2]); }
     else { opts.push(['hunt', 2], ['wood', 3], ['stone', 3]); }
     if (S.pets.length < 4) opts.push(['tame', 2]);
-    const spareN = S.spare.spear + S.spare.stones + S.spare.torch;
-    if (spareN < 3) opts.push(['craft', 2]);
+    if (spareCount() < 3) opts.push(['craft', 2]);
     opts.push(['build', pop >= cap() - 1 ? 5 : 1]);
   }
   let total = 0; for (const o of opts) total += o[1];
@@ -414,21 +524,29 @@ function doJob(v) {
   }
 }
 
+/* Cost the living wished for their weapon: stored on registration. */
+function specCost(key) {
+  const c = ((S.custom.createdCosts || {})[key]);
+  return c ? { wood: c.wood || 0, stone: c.stone || 0 } : null;
+}
+
 function finishJob(v) { // craft / build complete at camp
   const job = v.job;
   if (job.kind === 'craft') {
-    const canSpear = S.wood >= 3 && S.stone >= 2, canStones = S.stone >= 3, canTorch = S.wood >= 2;
+    // Every known weapon — coded or wished — is craftable at its own cost.
+    const table = WEAPONS();
+    const COST = { spear: { wood: 3, stone: 2 }, stones: { wood: 0, stone: 3 }, torch: { wood: 2, stone: 0 } };
     const opts = [];
-    if (canSpear) opts.push('spear', 'spear');
-    if (canStones) opts.push('stones');
-    if (canTorch) opts.push('torch');
+    for (const k of Object.keys(table)) {
+      const c = (S.custom.weapons || {})[k] && specCost(k) || COST[k] || { wood: 2, stone: 1 };
+      if (S.wood >= (c.wood || 0) && S.stone >= (c.stone || 0)) opts.push(k, k);
+    }
     if (!opts.length) { v.job = null; v.task = 'looking for work'; return; }
     const w = pick(opts);
-    if (w === 'spear') { S.wood -= 3; S.stone -= 2; }
-    else if (w === 'stones') S.stone -= 3;
-    else S.wood -= 2;
-    S.spare[w]++;
-    log(`${v.name} crafted a ${WEAPONS[w].label}.`);
+    const c = (S.custom.weapons || {})[w] && specCost(w) || COST[w] || { wood: 2, stone: 1 };
+    S.wood -= (c.wood || 0); S.stone -= (c.stone || 0);
+    S.spare[w] = (S.spare[w] || 0) + 1;
+    log(`${v.name} crafted a ${(weaponDef(w) || { label: w }).label}.`);
   } else {
     const costW = 15 + 3 * S.huts, costS = 8 + 2 * S.huts;
     if (S.wood >= costW && S.stone >= costS) {
@@ -509,7 +627,13 @@ function upkeep() {
     if (dead.length) pick(dead).charges = rndi(4, 7);
     else if (S.rocks.length < 16) S.rocks.push(mkRock());
   }
-  if (S.t % Math.max(20, Math.round(100 / eco.wildMul)) === 0 && S.wild.length < Math.round(8 * eco.wildMul)) S.wild.push(mkWild());
+  if (S.t % Math.max(20, Math.round(100 / eco.wildMul)) === 0 && S.wild.length < Math.round(8 * eco.wildMul)) {
+    const w = mkWild();
+    // Custom kinds the living wished into the forest join the respawn stream
+    // at a lower rate so a wished rabbit doesn't crowd out the deer.
+    if (!['deer', 'boar', 'rabbit', 'goat'].includes(w.kind) && Math.random() < 0.7) return;
+    S.wild.push(w);
+  }
   // monster spawns
   if (night && S.t % 40 === 0) {
     const maxM = Math.min(20, 1 + dayNum() / 2 + S.villagers.length / 4);
@@ -551,7 +675,35 @@ function villagerTick(v) {
       return; // no movement: rooted to the spot
     }
     if (v.gazeUntil && S.t >= v.gazeUntil) v.gazeUntil = 0;
-    if (!v.job && !chooseJob(v)) { v.task = 'looking for work'; return; }
+    driftDrives(v, 1);
+    // Free will: a being with a strong unmet need may refuse the work order
+    // and follow its own urge instead (its wont, set by AI or drives).
+    // Starving village overrides: survival first, freedom second.
+    if (!v.job && v.wont && !v.wontUsed && process.env.FREEWILL !== 'off') {
+      const d = ensureSoul(v).drives;
+      const need = Math.max(d.lonely, d.weary, d.hunger * 0.7, d.curious * 0.8);
+      const starving = S.food < S.villagers.length;
+      if (need > 55 && !starving && Math.random() < 0.5) {
+        v.wontUsed = true;
+        const act = interpretUrge(v, v.wont, 'villager');
+        v.task = act.task;
+        if (act.move) { if (moveToward(v, act.move.x, act.move.y, 1.0)) v.wont = null; }
+        else v.wont = null;
+        if (Math.random() < 0.1) d.lonely = Math.max(0, d.lonely - 10);
+        return;
+      }
+      if (need <= 30) v.wont = null; // content again — back to willing worker
+    }
+    if (!v.job && !chooseJob(v)) {
+      // No orders available: free time, not idleness — follow own urge.
+      if (v.wont && process.env.FREEWILL !== 'off') {
+        const act = interpretUrge(v, v.wont, 'villager');
+        v.task = act.task;
+        if (act.move) moveToward(v, act.move.x, act.move.y, 1.0);
+        return;
+      }
+      v.task = 'looking for work'; return;
+    }
     if (v.job) doJob(v);
     return;
   }
@@ -566,11 +718,22 @@ function villagerTick(v) {
   const vigil = awarenessStage() >= 3 ? 0.15 : 0;
   const home = { x: HOME.x + v.hx * 0.5, y: HOME.y + v.hy * 0.5 };
   const orders = captainOrders();
+  driftDrives(v, 1);
+  // Fear is real: monsters near camp raise it; courage (Captain) steadies it.
+  if (S.monsters.some(m => dist(m, HOME) < 120)) ensureSoul(v).drives.fear = clamp(ensureSoul(v).drives.fear + 0.3, 0, 100);
+  // Free will at night: a terrified unarmed being may bolt for the treeline
+  // instead of obeying the shelter order — fear overrules the Captain.
+  if (!v.weapon && process.env.FREEWILL !== 'off' && ensureSoul(v).drives.fear > 70 && Math.random() < 0.3) {
+    v.task = 'fleeing in terror, past all orders!';
+    const edge = nearest([{ x: 15, y: v.y }, { x: W - 15, y: v.y }, { x: v.x, y: 15 }, { x: v.x, y: H - 15 }], v);
+    moveToward(v, edge.x, edge.y, 1.8);
+    return;
+  }
   if (!v.weapon) {
-    // grab a weapon from the stockpile once at camp
+    // grab a weapon from the stockpile once at camp — whatever kinds exist, wished or coded
     if (dist(v, HOME) < 30) {
-      const w = S.spare.spear > 0 ? 'spear' : S.spare.stones > 0 ? 'stones' : S.spare.torch > 0 ? 'torch' : null;
-      if (w) { S.spare[w]--; v.weapon = w; log(`${v.name} grabbed a ${WEAPONS[w].label} to defend the village!`); }
+      const w = takeSpare();
+      if (w) { S.spare[w]--; v.weapon = w; log(`${v.name} grabbed a ${(weaponDef(w) || { label: w }).label} to defend the village!`); }
       else if (orders.unarmed === 'flee') {
         // Captain's scatter order: unarmed villagers run to the map edges
         v.task = 'fleeing into the dark!';
@@ -584,7 +747,7 @@ function villagerTick(v) {
   // armed: engage monsters within the Captain's range of camp
   const foe = nearest(S.monsters.filter(m => dist(m, HOME) < orders.engageRange), v);
   if (foe) {
-    const wpn = WEAPONS[v.weapon];
+    const wpn = weaponDef(v.weapon); if (!wpn) { v.weapon = null; return; } // custom weapon retired by a later wish
     v.task = `fighting a ${foe.kind}!`;
     if (dist(v, foe) <= wpn.range) {
       if (v.cooldown <= 0) {
@@ -610,12 +773,28 @@ function villagerTick(v) {
 /* ---------------- monsters, animals, pets ---------------- */
 function monsterTick(m) {
   if (m.cooldown > 0) m.cooldown--;
+  driftDrives(m, 1);
+  // Free will, predator edition: the monster's own urge can overrule the hunt.
+  // A sated one that wants to leave drifts to the treeline; a hungry hunter
+  // commits. The wont comes from the AI or from its own drives.
+  const d = ensureSoul(m).drives;
+  if (process.env.FREEWILL !== 'off' && m.wont && Math.random() < 0.4) {
+    const u = m.wont.toLowerCase();
+    if (/leave|away|gone|rest|sleep|not hungry|wander|treeline|forest/.test(u)) {
+      m.task = m.wont.slice(0, 60);
+      const edge = nearest([{ x: 15, y: m.y }, { x: W - 15, y: m.y }, { x: m.x, y: 15 }, { x: m.x, y: H - 15 }], m);
+      moveToward(m, edge.x, edge.y, 1.0);
+      if (Math.random() < 0.05) m.wont = null;
+      return;
+    }
+  }
   const prey = nearest(S.villagers.filter(v => v.hp > 0), m);
   const tgt = prey && dist(prey, m) < 140 ? prey : HOME;
   if (prey && dist(prey, m) < 140 && dist(prey, m) <= 10) {
     if (m.cooldown <= 0) {
       m.cooldown = 10;
       prey.hp -= 3 * rnd(0.7, 1.3);
+      d.hunger = Math.max(0, d.hunger - 25); // the kill feeds it — sated killers may wander off
       if (prey.hp <= 0 && !prey.loggedDeath) {
         prey.loggedDeath = true;
         S.stats.deaths++;
@@ -629,6 +808,15 @@ function monsterTick(m) {
 }
 
 function wander(e, cx, cy, range, speed) {
+  driftDrives(e, 0.5);
+  // Free will, small edition: a being with its own urge steers its wandering —
+  // toward company, away alone, or wherever curiosity pulls. The retarget dice
+  // still roll underneath, so this shapes rather than scripts.
+  if (process.env.FREEWILL !== 'off' && e.wont) {
+    const act = interpretUrge(e, e.wont, e.name ? 'pet' : 'animal');
+    if (act.move && Math.random() < 0.3) { e.tx = clamp(act.move.x, 10, W - 10); e.ty = clamp(act.move.y, 10, H - 10); }
+    if (Math.random() < 0.02) e.wont = null; // urges fade, new ones come
+  }
   if (--e.retarget <= 0 || (Math.abs(e.x - e.tx) < 4 && Math.abs(e.y - e.ty) < 4)) {
     e.tx = clamp(cx + rnd(-range, range), 10, W - 10);
     e.ty = clamp(cy + rnd(-range, range), 10, H - 10);
@@ -641,7 +829,31 @@ function wander(e, cx, cy, range, speed) {
 function tick() {
   S.t++;
   upkeep();
+  // Soul migration: old saves predate drives — ensoul everyone once per tick
+  // (cheap: property checks only, freshDrives runs once per being ever).
+  for (const v of S.villagers) ensureSoul(v);
+  for (const p of S.pets) ensureSoul(p);
+  for (const a of S.wild) ensureSoul(a);
+  for (const m of S.monsters) ensureSoul(m);
   for (const v of S.villagers) villagerTick(v);
+  // Free-will scheduler: a staggered slice of the living consult their own
+  // hearts each tick (fire-and-forget — the sim never waits). Rotation by tick
+  // means quota cost stays flat no matter the population.
+  if (freewillOn() && !brainQuiet()) {
+    const living = [...S.villagers.filter(v => v.age >= DAY), ...S.pets, ...S.wild.slice(0, 4), ...S.monsters.slice(0, 3)];
+    const slot = S.t % 25;
+    const one = living[slot % Math.max(1, living.length)];
+    if (one) {
+      if (one.age !== undefined) askInstinct(one, 'villager', one.name,
+        `an adult villager (${one.trait || 'quiet and watchful'})`, `${one.task || 'resting'}${one.weapon ? ', holding a ' + one.weapon : ', unarmed'}`);
+      else if (S.pets.includes(one)) askInstinct(one, 'pet', one.name || 'a pet',
+        `a tame ${one.kind || 'animal'} living with villagers`, 'fed and safe by the fire');
+      else if (S.monsters.includes(one)) askInstinct(one, 'monster', 'a ' + (one.kind || 'beast'),
+        `a hungry ${one.kind || 'creature'} of the dark`, 'circling the village fire, kept back by light');
+      else askInstinct(one, 'animal', 'a wild ' + (one.kind || 'animal'),
+        `a free wild ${one.kind || 'animal'}`, 'grazing the forest edge');
+    }
+  }
   // deaths (hunt injuries, starvation, age outside combat)
   for (const v of S.villagers) {
     if (v.hp <= 0 && !v.loggedDeath) {
@@ -763,6 +975,7 @@ function snapshot() {
       age: Math.floor(v.age / DAY), baby: v.age < DAY, carry: !!(v.job && v.job.carry),
       hp: Math.max(0, Math.ceil(v.hp)), weapon: v.weapon, task: v.task,
       trait: v.trait || null, gazing: !!(v.gazeUntil && S.t < v.gazeUntil),
+      mood: v.mood || 'calm', wont: v.wont || null, // free will: visible heart
     })),
     trees: S.trees.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), charges: t.charges })),
     rocks: S.rocks.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), charges: t.charges })),
@@ -789,6 +1002,12 @@ function load() {
     : [];
   delete raw.namePool;
   S = raw;
+  // Migration: saves predating the living-world registries gain them empty —
+  // the base tables carry on; wishes will fill the custom shelves.
+  if (!S.custom || typeof S.custom !== 'object') S.custom = { weapons: {}, wild: [], monsters: [] };
+  if (!S.custom.weapons || typeof S.custom.weapons !== 'object') S.custom.weapons = {};
+  if (!Array.isArray(S.custom.wild)) S.custom.wild = [];
+  if (!Array.isArray(S.custom.monsters)) S.custom.monsters = [];
   const missedMs = Date.now() - (raw.savedAt || Date.now());
   const missed = Math.min(MAX_CATCHUP, Math.floor(missedMs / (1000 / TPS)));
   pendingLogs = [];
@@ -1007,6 +1226,53 @@ async function runCouncil() { // ecologist + captain, staggered so failures stay
   } catch (_) { /* hold coded positions */ }
 }
 
+/* Creation hook for the evolver: the living wished for something that doesn't
+ * exist — register it into S.custom so the world itself grows. Weapons become
+ * craftable with their wished cost; wild kinds start spawning at the forest
+ * edge; monster kinds join the night. Rollback pops the registration.
+ * Returns { error } or {} — never throws. */
+let customRollback = null;
+function grantCustom(domain, spec) {
+  try {
+    if (domain === '__rollback') {
+      if (typeof customRollback === 'function') { try { customRollback(); } catch (_) {} }
+      customRollback = null;
+      return {};
+    }
+    if (!S.custom) S.custom = { weapons: {}, wild: [], monsters: [] };
+    if (domain === 'weapon') {
+      if (S.custom.weapons[spec.key]) return { error: `${spec.key} already exists` };
+      const prev = S.custom.weapons[spec.key];
+      S.custom.weapons[spec.key] = { dmg: spec.dmg, range: spec.range, breakP: spec.breakP, label: spec.name };
+      if (!S.custom.createdCosts) S.custom.createdCosts = {};
+      S.custom.createdCosts[spec.key] = { wood: spec.cost.wood || 0, stone: spec.cost.stone || 0 };
+      S.spare[spec.key] = S.spare[spec.key] || 0;
+      customRollback = () => { delete S.custom.weapons[spec.key]; delete S.spare[spec.key]; delete S.custom.createdCosts[spec.key]; if (prev) S.custom.weapons[spec.key] = prev; };
+      // Announce + seed: the wisher's weapon appears in the stockpile first.
+      S.spare[spec.key]++;
+      log(`🌟 The world itself answers: the ${spec.name} exists now. One rests by the fire, waiting for a hand.`);
+      return {};
+    }
+    if (domain === 'wild') {
+      if (wildKinds().includes(spec.kind)) return { error: `${spec.kind} already roams` };
+      S.custom.wild.push({ kind: spec.kind, label: spec.label });
+      customRollback = () => { S.custom.wild = S.custom.wild.filter(w => w.kind !== spec.kind); S.wild = S.wild.filter(a => a.kind !== spec.kind); };
+      const p = freeSpot();
+      S.wild.push({ id: S.nextId++, kind: spec.kind, x: p.x, y: p.y, tx: p.x, ty: p.y, retarget: 0 });
+      log(`🌟 The world itself answers: ${spec.label}s roam the forest now. The first one steps out of the treeline.`);
+      return {};
+    }
+    if (domain === 'monster') {
+      if (monsterKinds().includes(spec.kind)) return { error: `${spec.kind} already hunts` };
+      S.custom.monsters.push({ kind: spec.kind, label: spec.label, hp: spec.hp });
+      customRollback = () => { S.custom.monsters = S.custom.monsters.filter(m => m.kind !== spec.kind); S.monsters = S.monsters.filter(m => m.kind !== spec.kind); };
+      log(`🌟 The dark itself answers: ${spec.label}s hunt the night now. The villagers shiver without knowing why.`);
+      return {};
+    }
+    return { error: `unknown domain ${domain}` };
+  } catch (e) { return { error: String(e.message || e).slice(0, 120) }; }
+}
+
 let evoTimer = null;
 function scheduleEvolution() {
   if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) return;
@@ -1028,6 +1294,7 @@ function scheduleEvolution() {
         log(`🌟 ${name}'s wish came true: "${record.title}". The village marvels — the world itself listened.`);
         brain.remember(`${name} wished for "${record.title}" and the world granted it.`, 'wish');
       },
+      grantCustom, // creations: the living expanding their own world, no code written
     }, pendingWishes()).finally(() => {
       // next attempt after cooldown (evolver enforces it too — belt & braces)
       evoTimer = setTimeout(run, parseInt(process.env.EVO_COOLDOWN_MS || String(6 * 3600 * 1000), 10));

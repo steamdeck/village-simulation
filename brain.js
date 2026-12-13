@@ -535,6 +535,36 @@ async function wishVoice(who) {
   return { wish, why };
 }
 
+/* ---- 6c. Instincts: an unscripted living thing decides what to DO with its tick.
+ * This is the free-will core: the schedule (when a being moves/acts) is coded,
+ * but the CHOICE (what it wants to do) comes from the AI when keys allow, and
+ * from weighted self-interest (mood + drives) when they don't. Nothing in this
+ * function's outputs is restricted to a menu — when the being's chosen action
+ * matches something the coded body can do (work, rest, wander, socialize,
+ * comfort, play, explore, hide, feast, tend, mourn, celebrate), the body does it;
+ * when it doesn't match anything, the body still does the closest thing AND
+ * the being speaks its true urge aloud (log line) — which may become a wish.
+ * Reply ONLY compact JSON. ---- */
+async function instinct(who) {
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  const { text } = await chatSmart(
+    `You are ${who.name}, ${who.desc}. ` +
+    `Right now: ${who.situation}. ` +
+    `What do you FEEL like doing right now, honestly? Not your duty — your urge. ` +
+    `Reply ONLY compact JSON: {"urge":"under 12 words, plain medieval village life",` +
+    `"tone":"calm|joyful|restless|sad|afraid|tender|angry|curious"}. ` +
+    `Ordinary life only: no modern things, no magic, no code, no meta talk.`,
+    { maxTokens: 120, temperature: 1.0, timeoutMs: 20000 });
+  const j = extractJson(text);
+  if (!j || !j.urge) return null;
+  const urge = String(j.urge).slice(0, 120).trim();
+  if (urge.length < 3) return null;
+  if (/coin|money|electric|gun|car|phone|computer|internet|king|knight|dragon|wizard|magic|code|server|prompt|AI|model|evol|patch|restart|function|robot/i.test(urge))
+    return null;
+  const tone = /calm|joyful|restless|sad|afraid|tender|angry|curious/i.test(String(j.tone || '')) ? String(j.tone).toLowerCase() : 'calm';
+  return { urge, tone };
+}
+
 /* ---- sub-brains: small specialists that run on their own timers ----
  * Each keeps its own last-run state in memory.subbrains and writes lessons.
  * All fail safe: null/throw means "keep the coded behavior". */
@@ -601,15 +631,53 @@ async function architect(summary, evoHistory, wishes) { // proposes NEW features
       : ``) +
     `Otherwise propose ONE small concrete feature or balance tweak not recently attempted ` +
     `(examples: farming, walls, fishing, seasons, family lines, market, well, watchtower, medicine, festivals). ` +
-    `{"title":"under 8 words","idea":"one paragraph: what to add and why","area":"sim or viewer","grantedTo":"speaker name if adopting a wish, else null"}`,
+    `CREATION WISHES (new kind — highest calling): a wish may ask for something that does not exist yet — ` +
+    `a new weapon, a new wild animal, a new monster. Grant it with kind:"create", domain one of ` +
+    `weapon|wild|monster, and a spec: weapon needs {key,name,dmg,range,breakP,cost}; ` +
+    `wild needs {kind,label}; monster needs {kind,label,hp}. ` +
+    `Examples: {"title":"Ash's longbow","idea":"...","area":"sim","grantedTo":"Ash","kind":"create","domain":"weapon",` +
+    `"spec":{"key":"longbow","name":"longbow of Ash","dmg":14,"range":90,"breakP":0.05,"cost":{"wood":4,"stone":1}}} ` +
+    `or {"title":"Pip dreams of rabbits that glow","idea":"...","area":"sim","grantedTo":"Pip","kind":"create",` +
+    `"domain":"wild","spec":{"kind":"moonrabbit","label":"moonrabbit"}}. ` +
+    `Keep keys/kinds lowercase letters only, names short. Only ONE creation per reply. ` +
+    `{"title":"under 8 words","idea":"one paragraph: what to add and why","area":"sim or viewer","grantedTo":"speaker name if adopting a wish, else null",` +
+    `"kind":"tweak or create","domain":"weapon|wild|monster (create only)","spec":"object (create only)"}`,
     { maxTokens: 400, temperature: 0.9, timeoutMs: 45000 });
   const j = extractJson(text);
   if (!j || !j.title || !j.idea) return null;
-  return {
+  const out = {
     title: String(j.title).slice(0, 80), idea: String(j.idea).slice(0, 600),
     area: String(j.area || 'sim').toLowerCase().includes('view') ? 'viewer' : 'sim',
     grantedTo: j.grantedTo && String(j.grantedTo).length > 1 ? String(j.grantedTo).slice(0, 40) : null,
   };
+  // Creation wish: validate the spec shape now so the evolver can trust it.
+  if (String(j.kind || '').toLowerCase() === 'create') {
+    const domain = String(j.domain || '').toLowerCase();
+    const spec = (j.spec && typeof j.spec === 'object') ? j.spec : null;
+    const slug = s => typeof s === 'string' && /^[a-z]{3,20}$/.test(s);
+    let ok = false;
+    if (domain === 'weapon' && spec && slug(spec.key) && typeof spec.name === 'string' && spec.name.length >= 3) {
+      out.kind = 'create'; out.domain = 'weapon';
+      out.spec = {
+        key: spec.key, name: spec.name.slice(0, 40),
+        dmg: Math.max(1, Math.min(30, Number(spec.dmg) || 8)),
+        range: Math.max(5, Math.min(200, Number(spec.range) || 20)),
+        breakP: Math.max(0.01, Math.min(0.3, Number(spec.breakP) || 0.06)),
+        cost: {
+          wood: Math.max(0, Math.min(10, Math.floor(Number((spec.cost || {}).wood) || 0))),
+          stone: Math.max(0, Math.min(10, Math.floor(Number((spec.cost || {}).stone) || 0))),
+        },
+      };
+      ok = out.spec.cost.wood + out.spec.cost.stone > 0;
+    } else if ((domain === 'wild' || domain === 'monster') && spec && slug(spec.kind)) {
+      out.kind = 'create'; out.domain = domain;
+      out.spec = { kind: spec.kind, label: String(spec.label || spec.kind).slice(0, 40) };
+      if (domain === 'monster') out.spec.hp = Math.max(5, Math.min(60, Number(spec.hp) || 16));
+      ok = true;
+    }
+    if (!ok) { delete out.kind; delete out.domain; delete out.spec; } // malformed creation → plain tweak
+  }
+  return out;
 }
 
 /* Short names of currently-cooling OpenRouter models, for the viewer panel.
@@ -629,5 +697,5 @@ function orCoolingShort() {
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
   memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatBL, chatGroq, chatSmart, COUNCIL,
-  addressYou, converse, wishVoice, orCoolingShort, OR_MODELS,
+  addressYou, converse, wishVoice, instinct, orCoolingShort, OR_MODELS,
 };
