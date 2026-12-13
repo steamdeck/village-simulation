@@ -128,31 +128,42 @@ function drawHut(h, variant, night) {
 function drawAnimal(kind, x, y, title, ring) {
   const g = el('g', { class: 'dot', title: title || `wild ${kind}` }, map);
   if (ring) el('circle', { cx: x, cy: y, r: 8, fill: 'none', stroke: '#ffca28', 'stroke-width': 1, opacity: 0.8 }, g);
-  if (kind === 'deer') {
-    el('ellipse', { cx: x, cy: y, rx: 6, ry: 3.4, fill: '#8d6e63' }, g);
-    el('line', { x1: x + 4, y1: y - 1, x2: x + 6, y2: y - 4, stroke: '#8d6e63', 'stroke-width': 1.8 }, g);
-    el('circle', { cx: x + 6, cy: y - 5, r: 2.1, fill: '#8d6e63' }, g);
+  // A wished kind borrows the body its name points at (moonrabbit → rabbit),
+  // but wears its own name-hashed colors — new, not a copy.
+  const k = kind || 'goat';
+  const base = ['deer', 'boar', 'rabbit', 'goat'].includes(k) ? k
+    : ['rabbit', 'deer', 'boar', 'goat'].find(b => k.toLowerCase().includes(b)) || 'goat';
+  const custom = base !== k;
+  let hue = 0; if (custom) for (const c of k) hue = (hue * 31 + c.charCodeAt(0)) % 360;
+  const tint = light => custom ? `hsl(${hue},45%,${light}%)` : null;
+  // ✨ wished things shimmer faintly, so the eye knows the world grew
+  if (custom) el('circle', { cx: x, cy: y - 2, r: 9, fill: 'none', stroke: `hsl(${hue},70%,75%)`, 'stroke-width': 1, opacity: 0.5 }, g);
+  if (base === 'deer') {
+    const main = tint(62) || '#8d6e63';
+    el('ellipse', { cx: x, cy: y, rx: 6, ry: 3.4, fill: main }, g);
+    el('line', { x1: x + 4, y1: y - 1, x2: x + 6, y2: y - 4, stroke: main, 'stroke-width': 1.8 }, g);
+    el('circle', { cx: x + 6, cy: y - 5, r: 2.1, fill: main }, g);
     el('path', { d: `M ${x + 6} ${y - 7} l -2 -3 M ${x + 6} ${y - 7} l 2 -3`, stroke: '#d7ccc8', 'stroke-width': 1, fill: 'none' }, g);
     el('line', { x1: x - 3, y1: y + 3, x2: x - 3, y2: y + 7, stroke: '#6d4c41', 'stroke-width': 1.4 }, g);
     el('line', { x1: x + 3, y1: y + 3, x2: x + 3, y2: y + 7, stroke: '#6d4c41', 'stroke-width': 1.4 }, g);
-  } else if (kind === 'boar') {
-    el('ellipse', { cx: x, cy: y, rx: 6.5, ry: 4, fill: '#6d4c41' }, g);
-    el('circle', { cx: x + 6, cy: y, r: 1.8, fill: '#a1887f' }, g);
+  } else if (base === 'boar') {
+    const main = tint(38) || '#6d4c41';
+    el('ellipse', { cx: x, cy: y, rx: 6.5, ry: 4, fill: main }, g);
+    el('circle', { cx: x + 6, cy: y, r: 1.8, fill: custom ? tint(65) || main : '#a1887f' }, g);
     el('line', { x1: x - 5, y1: y - 3, x2: x + 3, y2: y - 4, stroke: '#4e342e', 'stroke-width': 1.2 }, g); // bristles
     el('line', { x1: x - 3, y1: y + 4, x2: x - 3, y2: y + 7, stroke: '#4e342e', 'stroke-width': 1.6 }, g);
     el('line', { x1: x + 3, y1: y + 4, x2: x + 3, y2: y + 7, stroke: '#4e342e', 'stroke-width': 1.6 }, g);
-  } else if (kind === 'rabbit') {
-    el('ellipse', { cx: x, cy: y, rx: 3.5, ry: 2.8, fill: '#bcaaa4' }, g);
-    el('circle', { cx: x + 3, cy: y - 2, r: 2, fill: '#bcaaa4' }, g);
-    el('line', { x1: x + 2.4, y1: y - 3.5, x2: x + 1.6, y2: y - 8, stroke: '#bcaaa4', 'stroke-width': 1.2 }, g);
-    el('line', { x1: x + 3.8, y1: y - 3.5, x2: x + 4.4, y2: y - 8, stroke: '#bcaaa4', 'stroke-width': 1.2 }, g);
-  } else { // goat, or a kind the living wished into the world (hue from its name)
-    const hk = (kind || '').length > 8 || !['deer', 'boar', 'rabbit', 'goat'].includes(kind)
-      ? (() => { let h = 0; for (const c of (kind || 'x')) h = (h * 31 + c.charCodeAt(0)) % 360; return h; })()
-      : null;
-    const body = hk === null ? '#d7ccc8' : `hsl(${hk},30%,72%)`, dark = hk === null ? '#8d6e63' : `hsl(${hk},30%,45%)`;
-    el('ellipse', { cx: x, cy: y, rx: 5.5, ry: 3.2, fill: body }, g);
-    el('circle', { cx: x + 5, cy: y - 3, r: 2, fill: body }, g);
+  } else if (base === 'rabbit') {
+    const main = tint(84) || '#bcaaa4';
+    el('ellipse', { cx: x, cy: y, rx: 3.5, ry: 2.8, fill: main }, g);
+    el('circle', { cx: x + 3, cy: y - 2, r: 2, fill: main }, g);
+    el('line', { x1: x + 2.4, y1: y - 3.5, x2: x + 1.6, y2: y - 8, stroke: main, 'stroke-width': 1.2 }, g);
+    el('line', { x1: x + 3.8, y1: y - 3.5, x2: x + 4.4, y2: y - 8, stroke: main, 'stroke-width': 1.2 }, g);
+    if (custom) el('circle', { cx: x + 3.6, cy: y - 2, r: 0.7, fill: '#ffffff', opacity: 0.9 }, g); // moon-glint eye
+  } else { // goat
+    const main = tint(72) || '#d7ccc8', dark = tint(45) || '#8d6e63';
+    el('ellipse', { cx: x, cy: y, rx: 5.5, ry: 3.2, fill: main }, g);
+    el('circle', { cx: x + 5, cy: y - 3, r: 2, fill: main }, g);
     el('path', { d: `M ${x + 4} ${y - 5} q -1 -3 -3 -3 M ${x + 6} ${y - 5} q 1 -3 3 -3`, stroke: dark, 'stroke-width': 1, fill: 'none' }, g);
     el('line', { x1: x + 5, y1: y - 1, x2: x + 5, y2: y + 2, stroke: dark, 'stroke-width': 1 }, g); // beard
     el('line', { x1: x - 2, y1: y + 3, x2: x - 2, y2: y + 7, stroke: dark, 'stroke-width': 1.4 }, g);
@@ -161,17 +172,26 @@ function drawAnimal(kind, x, y, title, ring) {
 }
 
 function drawMonster(m) {
-  const custom = m.kind && !MONSTER_SKIN[m.kind]; // a horror the living wished into the dark
+  const k = m.kind || '';
+  // A wished horror borrows the shape its name points at (mistwolf → wolf),
+  // but wears its own name-hashed colors — new, not a copy.
+  const base = ['shadow wolf', 'night goblin', 'bog ghoul'].includes(k) ? k
+    : ['wolf', 'goblin', 'ghoul', 'wraith', 'shade', 'fang'].find(b => k.toLowerCase().includes(b)) || null;
+  const skin0 = MONSTER_SKIN[base] || MONSTER_SKIN['shadow wolf'], eye0 = MONSTER_EYE[base] || '#ff5252';
+  const custom = k && !MONSTER_SKIN[k];
   let hk = 0;
-  if (custom) { for (const c of m.kind) hk = (hk * 31 + c.charCodeAt(0)) % 360; }
-  const skin = MONSTER_SKIN[m.kind] || `hsl(${hk},25%,18%)`, eye = MONSTER_EYE[m.kind] || `hsl(${(hk + 130) % 360},90%,60%)`;
+  if (custom) { for (const c of k) hk = (hk * 31 + c.charCodeAt(0)) % 360; }
+  const skin = MONSTER_SKIN[k] || (custom ? `hsl(${hk},25%,18%)` : skin0);
+  const eye = MONSTER_EYE[k] || (custom ? `hsl(${(hk + 130) % 360},90%,60%)` : eye0);
   const g = el('g', { class: 'dot', title: `${m.kind} (hp ${m.hp})` }, map);
+  if (custom) el('circle', { cx: m.x, cy: m.y, r: 10, fill: 'none', stroke: eye, 'stroke-width': 1, opacity: 0.5 }, g);
   el('ellipse', { cx: m.x, cy: m.y, rx: 7, ry: 5, fill: skin, stroke: eye, 'stroke-width': 1, opacity: 0.9 }, g);
-  if (m.kind === 'shadow wolf') {
+  const shape = base || 'shadow wolf';
+  if (shape.includes('wolf')) {
     el('polygon', { points: `${m.x - 5},${m.y - 3} ${m.x - 3},${m.y - 9} ${m.x - 1},${m.y - 3}`, fill: skin, stroke: eye, 'stroke-width': 0.7 }, g);
     el('polygon', { points: `${m.x + 1},${m.y - 3} ${m.x + 3},${m.y - 9} ${m.x + 5},${m.y - 3}`, fill: skin, stroke: eye, 'stroke-width': 0.7 }, g);
     el('line', { x1: m.x - 9, y1: m.y + 1, x2: m.x - 13, y2: m.y - 1, stroke: skin, 'stroke-width': 2 }, g); // tail
-  } else if (m.kind === 'night goblin') {
+  } else if (shape.includes('goblin')) {
     el('line', { x1: m.x - 5, y1: m.y - 3, x2: m.x - 11, y2: m.y - 7, stroke: skin, 'stroke-width': 1.8 }, g);
     el('line', { x1: m.x + 5, y1: m.y - 3, x2: m.x + 11, y2: m.y - 7, stroke: skin, 'stroke-width': 1.8 }, g);
   } else { // bog ghoul: reaching claws
