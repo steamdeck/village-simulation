@@ -106,6 +106,14 @@ For real HTTPS: point a domain at the IP, then `sudo apt install certbot python3
 
 ## 7. Updates & backups
 
+**You don't need to do anything.** The watchdog checks GitHub every 10 minutes
+and restarts into new code by itself (graceful handover: it saves the village
+first). Evolutions the village wrote itself are committed locally and rebased
+under your commits — it keeps its own changes AND yours. If a rebase ever
+conflicts, the update aborts, the tree is restored, and it retries next time.
+
+Manual, if you ever want it:
+
 ```bash
 cd ~/village
 git pull          # new code

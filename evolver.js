@@ -16,6 +16,9 @@
  *    pass within the timeout.
  *  - Cooldown between evolutions; consecutive-failure circuit breaker.
  *  - Every apply keeps a timestamped backup; rollback restores it.
+ *  - Applied evolutions are committed locally (village-evolver identity) so
+ *    the watchdog's self-update can rebase them under upstream commits
+ *    instead of seeing a dirty tree and skipping updates forever.
  */
 const fs = require('fs');
 const path = require('path');
@@ -134,6 +137,35 @@ function applyPatch(patch) {
   fs.writeFileSync(fp, src.replace(patch.oldText, patch.newText));
 }
 
+/* Commit an applied evolution locally (village-evolver identity) so the tree
+ * stays clean and the watchdog can fast-forward / rebase under upstream code.
+ * Never pushes — only the human pushes. Failure to commit never fails the
+ * evolution itself; it just means the watchdog will skip self-updates until
+ * the tree is clean again. Quota-safe: uses only the local git binary. */
+function commitEvolution(record) {
+  return new Promise(resolve => {
+    const msg = `evolution #${record.id}: ${record.title}` +
+      (record.grantedTo ? ` (granted wish of ${record.grantedTo})` : '');
+    const add = spawn('git', ['add', 'server.js', 'public/index.html'], { cwd: ROOT });
+    add.on('error', () => resolve(false));
+    add.on('close', code => {
+      if (code !== 0) return resolve(false);
+      const c = spawn('git',
+        ['-c', 'user.name=village-evolver', '-c', 'user.email=village@localhost',
+         'commit', '-m', msg, '--', 'server.js', 'public/index.html'],
+        { cwd: ROOT });
+      let err = '';
+      c.stderr.on('data', d => { err += d; });
+      c.on('error', () => resolve(false));
+      c.on('close', code2 => {
+        if (code2 === 0) log(`evolution #${record.id} committed locally`);
+        else log(`evolution #${record.id} not committed (${(err || 'nothing to commit?').slice(0, 120)})`);
+        resolve(code2 === 0);
+      });
+    });
+  });
+}
+
 /* ---- the AI side: architect idea -> code patch ----
  * Grounding: the model receives the FULL current source of the file it may
  * edit (input tokens are free on the :free route). Without this it
@@ -227,6 +259,7 @@ async function evolveCycle(summary, hooks = {}, wishes = []) {
     log(`evolution #${record.id} APPLIED: ${record.title}`);
     hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id} applied: "${record.title}"` +
       (idea.grantedTo ? ` — the wish of ${idea.grantedTo} is granted. 🌟` : '') + ` — restarting to take effect.`);
+    await commitEvolution(record); // keep the tree clean so watchdog self-update keeps working
     hooks.onApplied && hooks.onApplied(record); // server.js: graceful restart
     hooks.onGranted && idea.grantedTo && hooks.onGranted(idea.grantedTo, record);
     return { applied: record };
