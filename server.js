@@ -194,6 +194,7 @@ function newGame() {
     spare: { spear: 2, stones: 1, torch: 1 },
     brainWeights: null, brainNote: null, brainDay: 0,
     eco: null, orders: null, // council outputs; null = coded defaults
+    wishes: [], lastWishAt: 0, // the living's asks; the Architect may grant them in code
     presence: freshPresence(), // 👁 what the village knows about YOU (survives collapse)
     villagers: [], trees: [], rocks: [], wild: [], pets: [], monsters: [],
     usedNames: new Set(), logs: [],
@@ -457,6 +458,7 @@ function upkeep() {
       for (const v of S.villagers) deliverCarry(v);
       log(`Night falls on day ${dayNum()}. The villagers gather at the fire...`);
       garnish('dusk');
+      gatherWishes(); // 🌙 the Wishing Hour: the living speak their needs (fire-and-forget)
       runStrategy(); // fresh orders for the night: arm up, hold the fire
     } else {
       const fled = S.monsters.length;
@@ -750,6 +752,7 @@ function snapshot() {
     stats: { ...S.stats },
     pets: S.pets.length, monsters: S.monsters.length,
     aware: awarenessStage(),
+    wishes: (S.wishes || []).slice(-5).map(w => ({ from: w.from, kind: w.kind, wish: w.wish, day: w.day, granted: !!w.granted })),
     presence: S.presence ? {
       views: S.presence.views, gazes: S.presence.gazes, vigils: S.presence.vigils,
       addresses: S.presence.addresses, rites: S.presence.rites.slice(-6),
@@ -910,6 +913,68 @@ function ecoStatus() { // Ecologist's respawn multipliers (1 = coded default)
   return S.eco || { treeMul: 1, rockMul: 1, wildMul: 1 };
 }
 
+/* ---------------- wishes: the living ask for what they need ----------------
+ * At each dusk, up to 3 speakers are chosen — by HARDSHIP, not at random:
+ * hungry villagers, the unarmed, monster-slain mourners' kin, hungry pets,
+ * and (rarely) the monsters circling the fire. Each speaks ONE wish in its own
+ * voice via the AI. Wishes persist on S.wishes; the Architect reads them at
+ * the next evolution and may grant one in code. Granted wishes are logged in
+ * the voice of the village, never as code. */
+const WISH_COOLDOWN_TICKS = DAY; // at most one Wishing Hour per game-day
+function villageHardship(v) {
+  let h = [];
+  if (S.food < S.villagers.length * 2) h.push('the storehouse is nearly empty and bellies ache');
+  if (!v.weapon && S.night === false) h.push('night is coming and they have no weapon');
+  if (S.monsters.length > 4) h.push('monsters crowd the dark beyond the fire');
+  if (v.hp < 15) h.push('they are hurt and weak');
+  if (S.villagers.length >= popCap() - 1) h.push('there is no room to sleep and newborns have nowhere to go');
+  return h.length ? h.join('; ') : null;
+}
+async function gatherWishes() {
+  if (process.env.WISHES === 'off') return;
+  if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) return;
+  if (brainQuiet()) return; // boot/catch-up hush
+  if (S.t - (S.lastWishAt || -WISH_COOLDOWN_TICKS) < WISH_COOLDOWN_TICKS) return;
+  S.lastWishAt = S.t;
+  if (!Array.isArray(S.wishes)) S.wishes = [];
+  const speakers = [];
+  const adults = S.villagers.filter(v => v.age >= DAY);
+  const needy = adults.filter(villageHardship);
+  const pool = needy.length ? needy : adults;
+  for (let i = 0; i < 2 && pool.length; i++) {
+    const v = pool.splice(Math.floor(Math.random() * pool.length), 1)[0];
+    speakers.push({ kind: 'villager', name: v.name, trait: v.trait, task: v.task, weapon: v.weapon, hardship: villageHardship(v), day: dayNum(), pop: S.villagers.length, food: Math.floor(S.food), deaths: S.stats.deaths });
+  }
+  if (S.pets.length && Math.random() < 0.5) {
+    const p = pick(S.pets);
+    speakers.push({ kind: 'pet', name: p.name, sub: p.kind, hardship: S.food < 5 ? 'food is scarce even for the tame ones' : null });
+  }
+  if (S.monsters.length >= 3 && Math.random() < 0.3) {
+    const m = pick(S.monsters);
+    speakers.push({ kind: 'monster', name: m.kind, sub: m.kind, night: true, hardship: 'the fire keeps you hungry' });
+  }
+  if (!speakers.length) return;
+  log(`🌙 The Wishing Hour: ${speakers.map(s => s.name).join(', ')} speak${speakers.length === 1 ? 's' : ''} what the heart needs…`);
+  for (const s of speakers) {
+    try {
+      const w = await brain.wishVoice(s);
+      if (!w) continue;
+      S.wishes.push({ kind: s.kind, from: s.name, wish: w.wish, why: w.why, day: dayNum(), granted: false });
+      if (S.wishes.length > 12) S.wishes = S.wishes.slice(-12);
+      const voice = s.kind === 'villager' ? `💭 ${s.name} wishes: “${w.wish}” — ${w.why}.`
+        : s.kind === 'pet' ? `💭 ${s.name} the ${s.sub} pads around the fire, wanting: “${w.wish}” — ${w.why}.`
+        : `💭 From the dark beyond the fire, a ${s.sub} hungers: “${w.wish}” — ${w.why}.`;
+      log(voice);
+    } catch (_) { /* one silent voice never breaks the hour */ }
+  }
+}
+
+/* Wishes the Architect may read: ungranted ones, newest first (max 5). */
+function pendingWishes() {
+  if (!Array.isArray(S.wishes)) return [];
+  return S.wishes.filter(w => !w.granted).slice(-5);
+}
+
 /* Night-council state, set by the Captain sub-brain. */
 function captainOrders() {
   return S.orders || { engageRange: 170, unarmed: 'hide' };
@@ -956,7 +1021,14 @@ function scheduleEvolution() {
         log('🔄 Restarting with the new code…');
         setTimeout(() => process.exit(42), 3000); // 42 = watchdog: planned restart
       },
-    }).finally(() => {
+      onGranted: (name, record) => { // a living thing's wish came true — mark it, tell the village
+        if (Array.isArray(S.wishes)) {
+          for (const w of S.wishes) if (!w.granted && w.from === name) { w.granted = true; break; }
+        }
+        log(`🌟 ${name}'s wish came true: "${record.title}". The village marvels — the world itself listened.`);
+        brain.remember(`${name} wished for "${record.title}" and the world granted it.`, 'wish');
+      },
+    }, pendingWishes()).finally(() => {
       // next attempt after cooldown (evolver enforces it too — belt & braces)
       evoTimer = setTimeout(run, parseInt(process.env.EVO_COOLDOWN_MS || String(6 * 3600 * 1000), 10));
     });

@@ -60,6 +60,7 @@
     <div class="panel"><h2>Village Spirit 🧠</h2><div id="brain">…</div></div>
     <div class="panel"><h2>They Know 👁</h2><div id="aware" class="s0">…</div></div>
     <div class="panel"><h2>Evolution 🧬</h2><div id="evo" style="font-size:13px">…</div></div>
+    <div class="panel"><h2>Wishes 💭</h2><div id="wishes" style="font-size:13px">…</div></div>
     <div class="panel"><h2>People</h2><div id="people"></div></div>
     <div class="panel"><h2>Talk to them 💬</h2>
       <div style="font-size:12px;color:#8a9aad;margin-bottom:4px">Ask anything — whoever you clicked answers. Otherwise, someone steps forward.</div>
@@ -325,8 +326,17 @@ function renderEvo(evoEl, evo) {
     (evo.consecutiveFailures ? `<br><span style="color:#e08a8a">⚠ ${evo.consecutiveFailures} consecutive failures</span>` : '');
   if (last) html += `<br><span style="color:#8a9aad">last: #${last.id} “${esc(last.title)}” — ${esc(last.status)}${last.detail ? ' (' + esc(last.detail) + ')' : ''}</span>`;
   const applied = evo.history.filter(h => h.status === 'applied').slice(-3).reverse();
-  if (applied.length) html += `<br><span style="color:#8a9aad">applied: ${applied.map(h => '#' + h.id + ' ' + esc(h.title)).join(' · ')}</span>`;
+  if (applied.length) html += `<br><span style="color:#8a9aad">applied: ${applied.map(h => '#' + h.id + ' ' + esc(h.title) + (h.grantedTo ? ' 🌟' : '')).join(' · ')}</span>`;
   evoEl.innerHTML = html;
+}
+function renderWishes(s) {
+  const wEl = document.getElementById('wishes');
+  if (!wEl) return;
+  const list = (s.wishes || []).slice().reverse();
+  if (!list.length) { wEl.innerHTML = `<span style="color:#8a9aad">No wishes yet — at dusk, the needy speak.</span>`; return; }
+  wEl.innerHTML = list.map(w =>
+    `<div>${w.granted ? '🌟' : '💭'} <b>${esc(w.from)}</b> <span style="color:#8a9aad">(${esc(w.kind)}, day ${w.day})</span><br>“${esc(w.wish)}”${w.granted ? ' — <b>granted</b>' : ''}</div>`
+  ).join('');
 }
 function renderPeople(s) {
   peopleEl.innerHTML = '';
@@ -386,7 +396,7 @@ function renderAware(s) {
   };
 }
 
-function onSnap(s) { lastSnap = s; draw(s); renderHUD(s); renderPeople(s); renderAware(s); }
+function onSnap(s) { lastSnap = s; draw(s); renderHUD(s); renderPeople(s); renderAware(s); renderWishes(s); }
 
 let ws = null;
 function heartbeat() { // 👁 tell the sim we're still watching (and who we're looking at)

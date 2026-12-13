@@ -504,6 +504,37 @@ async function converse(who, question) {
   return clean && clean.length > 8 ? clean : null;
 }
 
+/* ---- 6b. Wishes: a living thing says what ONE small thing would make its
+ * life better. The Architect may adopt a wish as the next evolution — and the
+ * evolver grants it in code. Villagers wish for world-things (walls, wells);
+ * they never know they are code. Reply ONLY compact JSON. ---- */
+async function wishVoice(who) {
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  const kindLine =
+    who.kind === 'villager'
+      ? `You are ${who.name}, an adult villager in a tiny medieval forest village (no money, no electricity, no modern things, no magic). ` +
+        `Trait: ${who.trait || 'quiet and watchful'}. Right now: ${who.task || 'resting'}${who.weapon ? ', holding a ' + who.weapon : ', unarmed'}. ` +
+        `Hardship: ${who.hardship || 'none in particular'}. The village: day ${who.day}, ${who.pop} villagers, food ${who.food}, ${who.deaths} dead so far.`
+      : who.kind === 'pet'
+        ? `You are ${who.name}, a tame ${who.sub} living with villagers around a campfire. You are fed but life is simple. ` +
+          `Hardship: ${who.hardship || 'none in particular'}.`
+        : `You are a ${who.sub}, a hungry creature of the dark forest. The villagers huddle around a bright painful fire ` +
+          `holding sharp sticks, and you cannot reach them. Night ${who.night ? 'is here' : 'will come again'}. ` +
+          `Hardship: ${who.hardship || 'the fire keeps you hungry'}.`;
+  const { text } = await chatSmart(
+    kindLine + ` What ONE small concrete thing in your world would make your life better or safer? ` +
+    `A wall, a well, a bell, warmer huts, more spears, a fence, a deeper forest — things that could be BUILT. ` +
+    `Reply ONLY compact JSON: {"wish":"under 10 words","why":"under 20 words"}. No modern things, no code, no meta talk.`,
+    { maxTokens: 150, temperature: 1.0, timeoutMs: 25000 });
+  const j = extractJson(text);
+  if (!j || !j.wish || !j.why) return null;
+  const wish = String(j.wish).slice(0, 80).trim(), why = String(j.why).slice(0, 160).trim();
+  if (wish.length < 3 || why.length < 3) return null;
+  if (/coin|money|electric|gun|car|phone|computer|internet|king|knight|dragon|wizard|magic|code|server|prompt|AI|model|evol|patch|restart|function|robot/i.test(wish + ' ' + why))
+    return null;
+  return { wish, why };
+}
+
 /* ---- sub-brains: small specialists that run on their own timers ----
  * Each keeps its own last-run state in memory.subbrains and writes lessons.
  * All fail safe: null/throw means "keep the coded behavior". */
@@ -549,9 +580,14 @@ async function captain(summary) { // night defense: who fights, who hides
   };
 }
 
-async function architect(summary, evoHistory) { // proposes NEW features for the evolver
+async function architect(summary, evoHistory, wishes) { // proposes NEW features for the evolver
   if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || !COUNCIL.architect) return null;
   const recent = (evoHistory || []).slice(-5).map(e => `- #${e.id} ${e.title} (${e.status})`).join('\n') || 'none yet';
+  const wishBlock = (wishes && wishes.length)
+    ? `Wishes from the living (a villager, pet or monster spoke these in their own voice; ` +
+      `adopt ONE as your proposal when it is concrete and buildable — quote its wish as your title seed):\n` +
+      wishes.map(w => `- [${w.kind}] ${w.from}: "${w.wish}" — ${w.why}`).join('\n') + '\n'
+    : 'No wishes from the living this cycle — propose your own idea.\n';
   const { text } = await chatSmart(
     `You are the Architect spirit of a self-improving village sim (Node.js, one server.js, plain SVG viewer). ` +
     `Reply ONLY compact JSON, no other text.\n` +
@@ -559,15 +595,20 @@ async function architect(summary, evoHistory) { // proposes NEW features for the
     `wood ${summary.wood}, stone ${summary.stone}, huts ${summary.huts}, pets ${summary.pets}, kills ${summary.kills}.\n` +
     `Memories:\n${lessonText()}\n` +
     `Past evolutions:\n${recent}\n` +
-    `Propose ONE small concrete feature or balance tweak not recently attempted ` +
+    wishBlock +
+    (wishes && wishes.length
+      ? `If you adopt a wish, set "grantedTo" to its speaker's name and shape the title around the wish. `
+      : ``) +
+    `Otherwise propose ONE small concrete feature or balance tweak not recently attempted ` +
     `(examples: farming, walls, fishing, seasons, family lines, market, well, watchtower, medicine, festivals). ` +
-    `{"title":"under 8 words","idea":"one paragraph: what to add and why","area":"sim or viewer"}`,
+    `{"title":"under 8 words","idea":"one paragraph: what to add and why","area":"sim or viewer","grantedTo":"speaker name if adopting a wish, else null"}`,
     { maxTokens: 400, temperature: 0.9, timeoutMs: 45000 });
   const j = extractJson(text);
   if (!j || !j.title || !j.idea) return null;
   return {
     title: String(j.title).slice(0, 80), idea: String(j.idea).slice(0, 600),
     area: String(j.area || 'sim').toLowerCase().includes('view') ? 'viewer' : 'sim',
+    grantedTo: j.grantedTo && String(j.grantedTo).length > 1 ? String(j.grantedTo).slice(0, 40) : null,
   };
 }
 
@@ -588,5 +629,5 @@ function orCoolingShort() {
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
   memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatBL, chatGroq, chatSmart, COUNCIL,
-  addressYou, converse, orCoolingShort, OR_MODELS,
+  addressYou, converse, wishVoice, orCoolingShort, OR_MODELS,
 };

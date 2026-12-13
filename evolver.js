@@ -169,8 +169,11 @@ async function proposeCodePatch(idea, summary) {
   return { file: j.file, title: String(j.title).slice(0, 80), oldText: j.oldText, newText: j.newText };
 }
 
-/* ---- one full evolution cycle ---- */
-async function evolveCycle(summary, hooks = {}) {
+/* ---- one full evolution cycle ----
+ * `wishes` (optional): ungranted wishes from the living, passed to the
+ * Architect — who may adopt one as the evolution. Granted wishes are marked
+ * in the caller's S.wishes via hooks.onGranted(grantedTo, record). */
+async function evolveCycle(summary, hooks = {}, wishes = []) {
   if (evo.running) return { skipped: 'already running' };
   if (!brain.status.enabled) return { skipped: 'brain disabled (no API key)' };
   if (Date.now() - evo.lastEvoAt < COOLDOWN_MS) return { skipped: 'cooldown' };
@@ -180,8 +183,8 @@ async function evolveCycle(summary, hooks = {}) {
   evo.running = true;
   const record = { id: (evo.history.length ? evo.history[evo.history.length - 1].id + 1 : 1), at: Date.now(), title: '', status: 'started', detail: '' };
   try {
-    // 1. architect dreams up a feature
-    const idea = await brain.architect(summary, evo.history);
+    // 1. architect dreams up a feature (or adopts a wish from the living)
+    const idea = await brain.architect(summary, evo.history, wishes);
     if (!idea) throw new Error('architect returned no idea');
     record.title = idea.title;
     log(`evolution #${record.id}: "${idea.title}" (${idea.area})`);
@@ -214,11 +217,18 @@ async function evolveCycle(summary, hooks = {}) {
     evo.consecutiveFailures = 0;
     record.status = 'applied';
     record.detail = `${patch.file}, backup ${record.backup}`;
+    if (idea.grantedTo) {
+      record.grantedTo = idea.grantedTo;
+      record.detail += `, granted wish of ${idea.grantedTo}`;
+    }
     evo.history.push(record); saveEvo();
-    brain.remember(`Evolution #${record.id} "${record.title}" applied and working`, 'evolution');
+    brain.remember(`Evolution #${record.id} "${record.title}" applied and working` +
+      (idea.grantedTo ? ` — granted the wish of ${idea.grantedTo}` : ''), 'evolution');
     log(`evolution #${record.id} APPLIED: ${record.title}`);
-    hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id} applied: "${record.title}" — restarting to take effect.`);
+    hooks.onLog && hooks.onLog(`🧬 Evolution #${record.id} applied: "${record.title}"` +
+      (idea.grantedTo ? ` — the wish of ${idea.grantedTo} is granted. 🌟` : '') + ` — restarting to take effect.`);
     hooks.onApplied && hooks.onApplied(record); // server.js: graceful restart
+    hooks.onGranted && idea.grantedTo && hooks.onGranted(idea.grantedTo, record);
     return { applied: record };
   } catch (e) {
     evo.lastEvoAt = Date.now();
