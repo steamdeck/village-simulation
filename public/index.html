@@ -106,6 +106,80 @@ const HUT_ROOF = ['#c9a227', '#5d3a2a', '#b09a72'];   // thatch, shingle, canvas
 const HUT_ROOF_D = ['#8a6b1f', '#3f2718', '#7d6a4f'];
 const MONSTER_SKIN = { 'shadow wolf': '#21242b', 'night goblin': '#2e4a2e', 'bog ghoul': '#5d6b66' };
 const MONSTER_EYE = { 'shadow wolf': '#ff5252', 'night goblin': '#ffeb3b', 'bog ghoul': '#76ff03' };
+let SHAPES = {}; // granted silhouette specs, riding the snapshot — the living's own bodies
+/* SHAPE COMPOSER — true new silhouettes from wished specs, no code needed.
+ * A spec: {body:'quad'|'long'|'round'|'tall', legs:0-4, ears:'none'|'round'|'long'|'horns'|'antlers',
+ * tail:'none'|'short'|'long', wings:false|true, extra:'none'|'bristles'|'beard'|'tusks'|'glow',
+ * size:0.6-1.6, hue:0-360, light:30-85}. Anything missing falls back safely. */
+function drawComposed(g, x, y, spec, night) {
+  const b = spec.body || 'quad', size = Math.max(0.6, Math.min(1.6, spec.size || 1));
+  const hue = spec.hue === undefined ? 100 : spec.hue, light = spec.light || 60;
+  const main = `hsl(${hue},40%,${light}%)`, dark = `hsl(${hue},35%,${Math.max(15, light - 25)}%)`;
+  const glow = `hsl(${hue},80%,${Math.min(85, light + 20)}%)`;
+  const W2 = { quad: [7, 4.5], long: [10, 3.2], round: [5.5, 5], tall: [4.5, 7] }[b] || [7, 4.5];
+  const s = v => v * size;
+  el('ellipse', { cx: x, cy: y, rx: s(W2[0]), ry: s(W2[1]), fill: main, stroke: dark, 'stroke-width': 1 }, g);
+  const nLegs = Math.max(0, Math.min(4, spec.legs === undefined ? 2 : spec.legs));
+  for (let i = 0; i < nLegs; i++) {
+    const lx = x + (nLegs === 1 ? 0 : (i - (nLegs - 1) / 2) * s(5));
+    el('line', { x1: lx, y1: y + s(W2[1]) - 1, x2: lx, y2: y + s(W2[1]) + s(4), stroke: dark, 'stroke-width': 1.4 }, g);
+  }
+  const hx = x + s(W2[0]) * 0.9, hy = y - s(W2[1]) * 0.5;
+  el('circle', { cx: hx, cy: hy, r: s(2.4), fill: main, stroke: dark, 'stroke-width': 0.8 }, g);
+  if (spec.eyes !== 'none') {
+    el('circle', { cx: hx + s(1), cy: hy - s(0.5), r: s(0.7), fill: spec.extra === 'glow' ? glow : '#1a1a1a' }, g);
+    if (spec.extra === 'glow') el('circle', { cx: hx + s(1), cy: hy - s(0.5), r: s(1.4), fill: 'none', stroke: glow, 'stroke-width': 0.8, opacity: 0.7 }, g);
+  }
+  const ears = spec.ears || 'none';
+  if (ears === 'long') {
+    el('line', { x1: hx - s(0.5), y1: hy - s(2), x2: hx - s(1.5), y2: hy - s(7), stroke: main, 'stroke-width': 1.2 }, g);
+    el('line', { x1: hx + s(0.5), y1: hy - s(2), x2: hx + s(1.5), y2: hy - s(7), stroke: main, 'stroke-width': 1.2 }, g);
+  } else if (ears === 'round') {
+    el('circle', { cx: hx - s(1.5), cy: hy - s(2.5), r: s(1), fill: main, stroke: dark, 'stroke-width': 0.6 }, g);
+    el('circle', { cx: hx + s(1.5), cy: hy - s(2.5), r: s(1), fill: main, stroke: dark, 'stroke-width': 0.6 }, g);
+  } else if (ears === 'horns') {
+    el('path', { d: `M ${hx - s(1)} ${hy - s(2)} q -1 -3 -3 -3 M ${hx + s(1)} ${hy - s(2)} q 1 -3 3 -3`, stroke: dark, 'stroke-width': 1, fill: 'none' }, g);
+  } else if (ears === 'antlers') {
+    el('path', { d: `M ${hx} ${hy - s(2)} l -2 -3 M ${hx} ${hy - s(2)} l 2 -3`, stroke: '#d7ccc8', 'stroke-width': 1, fill: 'none' }, g);
+  }
+  if ((spec.tail || 'none') === 'long') el('line', { x1: x - s(W2[0]), y1: y, x2: x - s(W2[0]) - s(5), y2: y - s(2), stroke: dark, 'stroke-width': 1.6 }, g);
+  else if (spec.tail === 'short') el('line', { x1: x - s(W2[0]), y1: y, x2: x - s(W2[0]) - s(2.5), y2: y, stroke: dark, 'stroke-width': 2 }, g);
+  if (spec.wings) {
+    el('ellipse', { cx: x - s(2), cy: y - s(W2[1]) - s(1), rx: s(4), ry: s(1.8), fill: glow, opacity: 0.55 }, g);
+    el('ellipse', { cx: x + s(2), cy: y - s(W2[1]) - s(1), rx: s(4), ry: s(1.8), fill: glow, opacity: 0.55 }, g);
+  }
+  if (spec.extra === 'bristles') el('line', { x1: x - s(4), y1: y - s(3), x2: x + s(3), y2: y - s(3.5), stroke: dark, 'stroke-width': 1.2 }, g);
+  else if (spec.extra === 'beard') el('line', { x1: hx, y1: hy + s(1.5), x2: hx, y2: hy + s(4), stroke: dark, 'stroke-width': 1 }, g);
+  else if (spec.extra === 'tusks') {
+    el('line', { x1: hx + s(1), y1: hy + s(1.5), x2: hx, y2: hy + s(3.5), stroke: '#fff', 'stroke-width': 1 }, g);
+    el('line', { x1: hx + s(2), y1: hy + s(1.5), x2: hx + s(2.5), y2: hy + s(3.5), stroke: '#fff', 'stroke-width': 1 }, g);
+  }
+  return { hue, main };
+}
+
+/* STRUCTURE SHAPES — wished buildings draw from their own spec too:
+ * {form:'tower'|'wall'|'dome'|'spire'|'pit', hue, height:1-3}. */
+function drawStructureShape(g, x, y, spec, night) {
+  const hue = spec.hue === undefined ? 30 : spec.hue, hh = Math.max(1, Math.min(3, spec.height || 1.5));
+  const main = `hsl(${hue},30%,${night ? 32 : 45}%)`, dark = `hsl(${hue},30%,25%)`, lit = '#ffca28';
+  const form = spec.form || 'tower';
+  if (form === 'tower' || form === 'spire') {
+    el('rect', { x: x - 8, y: y - 14 * hh, width: 16, height: 14 * hh, fill: main, stroke: dark, 'stroke-width': 1 }, g);
+    if (form === 'spire') el('polygon', { points: `${x - 10},${y - 14 * hh} ${x},${y - 14 * hh - 10} ${x + 10},${y - 14 * hh}`, fill: dark }, g);
+    else el('rect', { x: x - 9, y: y - 14 * hh - 3, width: 18, height: 4, fill: dark }, g);
+  } else if (form === 'wall') {
+    el('rect', { x: x - 18, y: y - 8 * hh, width: 36, height: 8 * hh, fill: main, stroke: dark, 'stroke-width': 1 }, g);
+    for (let i = -15; i <= 15; i += 6) el('rect', { x: x + i, y: y - 8 * hh - 3, width: 4, height: 3, fill: dark }, g);
+  } else if (form === 'dome') {
+    el('rect', { x: x - 10, y: y - 6, width: 20, height: 6, fill: main, stroke: dark, 'stroke-width': 1 }, g);
+    el('path', { d: `M ${x - 10} ${y - 6} A 10 10 0 0 1 ${x + 10} ${y - 6}`, fill: main, stroke: dark, 'stroke-width': 1 }, g);
+  } else { // pit / well: a dark ring with depth
+    el('ellipse', { cx: x, cy: y, rx: 10, ry: 5, fill: dark }, g);
+    el('ellipse', { cx: x, cy: y - 1, rx: 7, ry: 3.2, fill: '#0a0a0a' }, g);
+  }
+  el('rect', { x: x - 2, y: y - 8, width: 4, height: 6, fill: night ? lit : '#2a1c10' }, g); // lamp window
+  if (night) el('circle', { cx: x, cy: y - 5, r: 16, fill: lit, opacity: 0.12 }, g); // its own small glow
+}
 
 function drawHut(h, variant, night) {
   const g = el('g', { class: 'dot', title: 'hut' }, map);
@@ -138,6 +212,13 @@ function drawAnimal(kind, x, y, title, ring) {
   const tint = light => custom ? `hsl(${hue},45%,${light}%)` : null;
   // ✨ wished things shimmer faintly, so the eye knows the world grew
   if (custom) el('circle', { cx: x, cy: y - 2, r: 9, fill: 'none', stroke: `hsl(${hue},70%,75%)`, 'stroke-width': 1, opacity: 0.5 }, g);
+  // A wished kind: first try a granted SHAPE (true new silhouette from the
+  // composer), else borrow the body its name points at (moonrabbit → rabbit).
+  if (custom && SHAPES[k]) {
+    const c = drawComposed(g, x, y, SHAPES[k], false);
+    el('circle', { cx: x, cy: y - 2, r: 10, fill: 'none', stroke: c.main, 'stroke-width': 1, opacity: 0.5 }, g);
+    return;
+  }
   if (base === 'deer') {
     const main = tint(62) || '#8d6e63';
     el('ellipse', { cx: x, cy: y, rx: 6, ry: 3.4, fill: main }, g);
@@ -184,6 +265,14 @@ function drawMonster(m) {
   const skin = MONSTER_SKIN[k] || (custom ? `hsl(${hk},25%,18%)` : skin0);
   const eye = MONSTER_EYE[k] || (custom ? `hsl(${(hk + 130) % 360},90%,60%)` : eye0);
   const g = el('g', { class: 'dot', title: `${m.kind} (hp ${m.hp})` }, map);
+  // A wished horror with a granted SHAPE: true new silhouette from the composer.
+  if (custom && SHAPES[k] && SHAPES[k].horror) {
+    const c = drawComposed(g, m.x, m.y, { ...SHAPES[k], eyes: 'glow' }, true);
+    el('circle', { cx: m.x, cy: m.y, r: 11, fill: 'none', stroke: c.main, 'stroke-width': 1, opacity: 0.5 }, g);
+    el('circle', { cx: m.x - 2.5, cy: m.y - 1, r: 1.2, fill: eye }, g);
+    el('circle', { cx: m.x + 2.5, cy: m.y - 1, r: 1.2, fill: eye }, g);
+    return;
+  }
   if (custom) el('circle', { cx: m.x, cy: m.y, r: 10, fill: 'none', stroke: eye, 'stroke-width': 1, opacity: 0.5 }, g);
   el('ellipse', { cx: m.x, cy: m.y, rx: 7, ry: 5, fill: skin, stroke: eye, 'stroke-width': 1, opacity: 0.9 }, g);
   const shape = base || 'shadow wolf';
@@ -240,9 +329,19 @@ function draw(s) {
   el('rect', { x: 0, y: 0, width: 800, height: 500, fill: '#1d3320' }, map); // grass
   el('ellipse', { cx: 400, cy: 250, rx: 130, ry: 95, fill: '#24402a' }, map); // trampled clearing
 
+  // granted shape specs ride the snapshot — true new silhouettes need no code
+  SHAPES = s.shapes || {};
+
   // huts spiral around the fire — 3 designs cycling so the sprawl reads as a village
   let hi = 0;
   for (const h of s.hutPos) drawHut(h, hi++ % 3, s.night);
+  // wished structures stand beside the huts — the skyline the living built
+  for (const st of (s.structures || [])) {
+    const g = el('g', { class: 'dot', title: `${st.label} (raised by ${st.by || 'the village'})` }, map);
+    const spec = (SHAPES[st.kind] && SHAPES[st.kind].building) || SHAPES[st.kind] || { form: 'tower', hue: 30, height: 1.5 };
+    if (spec.building || spec.form) drawStructureShape(g, st.x, st.y, spec.building || spec, s.night);
+    else { el('rect', { x: st.x - 8, y: st.y - 12, width: 16, height: 12, fill: '#7a5c3e', stroke: '#4c3822', 'stroke-width': 1 }, g); }
+  }
   // campfire: stone ring, crossed logs, living flame
   el('circle', { cx: 400, cy: 250, r: 11, fill: 'none', stroke: '#616161', 'stroke-width': 2, 'stroke-dasharray': '3,2' }, map);
   el('rect', { x: 392, y: 248, width: 16, height: 3.5, rx: 1.5, fill: '#4e342e', transform: 'rotate(25 400 250)' }, map);

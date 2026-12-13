@@ -631,17 +631,30 @@ async function architect(summary, evoHistory, wishes) { // proposes NEW features
       : ``) +
     `Otherwise propose ONE small concrete feature or balance tweak not recently attempted ` +
     `(examples: farming, walls, fishing, seasons, family lines, market, well, watchtower, medicine, festivals). ` +
-    `CREATION WISHES (new kind — highest calling): a wish may ask for something that does not exist yet — ` +
-    `a new weapon, a new wild animal, a new monster. Grant it with kind:"create", domain one of ` +
-    `weapon|wild|monster, and a spec: weapon needs {key,name,dmg,range,breakP,cost}; ` +
-    `wild needs {kind,label}; monster needs {kind,label,hp}. ` +
+    `CREATION WISHES (new kind — highest calling): a wish may ask for something that does not exist yet. ` +
+    `Grant it with kind:"create" and a domain + spec. Domains:\n` +
+    `weapon {key,name,dmg 1-30,range 5-200,breakP 0.01-0.3,cost:{wood 0-10,stone 0-10}, non-zero} · ` +
+    `wild {kind,label} · monster {kind,label,hp 5-60} · ` +
+    `job {key,label,verb,go,work,back (short phrases),need:trees|rocks|wild|camp,ticks 5-120,` +
+    `yield:{food 0-10,wood 0-5,stone 0-5},hurtP 0-0.3,hurtMin/hurtMax 1-8,tameP 0-0.5} — ` +
+    `a NEW WAY OF LIVING (fishing at the treeline need:wild yield:food, farming need:camp yield:food, gathering…); ` +
+    `needs hutPos-free ground? no — jobs need no buildings.` +
+    `building {key,label,cost:{wood 0-30,stone 0-30},effect:{house 0-6,guard 0-60,aura:heal|scare|null},` +
+    `shape:{form:tower|wall|dome|spire|pit,hue 0-360,height 1-3}} — a structure that STANDS ` +
+    `(house adds beds to the cap, guard extends the night engage range); ` +
+    `tuning {key (one of ${'eatAt starveAt starveDmg oldAge oldAgeP birthFood birthP birthCost petBreedEvery petBreedP huntHurtP huntHurtMin huntHurtMax petScrapP fightCooldown monsterEvery monsterMax refuseNeed fearFlee'.split(' ').join(', ')},value (number, sane range),label} — ` +
+    `a law of the world retuned; ` +
+    `shape {kind,label,horror true|false,shape:{body:quad|long|round|tall,legs 0-4,ears:none|round|long|horns|antlers,` +
+    `tail:none|short|long,wings true|false,extra:none|bristles|beard|tusks|glow,size 0.6-1.6,hue 0-360,light 30-85}} — ` +
+    `a TRUE NEW SILHOUETTE for a wished kind (fox needs body:quad ears:round tail:long, bird needs wings:true legs:2…). ` +
+    `Pair it with the wild/monster creation, or grant it later for an existing kind.\n` +
     `Examples: {"title":"Ash's longbow","idea":"...","area":"sim","grantedTo":"Ash","kind":"create","domain":"weapon",` +
     `"spec":{"key":"longbow","name":"longbow of Ash","dmg":14,"range":90,"breakP":0.05,"cost":{"wood":4,"stone":1}}} ` +
     `or {"title":"Pip dreams of rabbits that glow","idea":"...","area":"sim","grantedTo":"Pip","kind":"create",` +
     `"domain":"wild","spec":{"kind":"moonrabbit","label":"moonrabbit"}}. ` +
     `Keep keys/kinds lowercase letters only, names short. Only ONE creation per reply. ` +
     `{"title":"under 8 words","idea":"one paragraph: what to add and why","area":"sim or viewer","grantedTo":"speaker name if adopting a wish, else null",` +
-    `"kind":"tweak or create","domain":"weapon|wild|monster (create only)","spec":"object (create only)"}`,
+    `"kind":"tweak or create","domain":"weapon|wild|monster|job|building|tuning|shape (create only)","spec":"object (create only)"}`,
     { maxTokens: 400, temperature: 0.9, timeoutMs: 45000 });
   const j = extractJson(text);
   if (!j || !j.title || !j.idea) return null;
@@ -674,6 +687,90 @@ async function architect(summary, evoHistory, wishes) { // proposes NEW features
       out.spec = { kind: spec.kind, label: String(spec.label || spec.kind).slice(0, 40) };
       if (domain === 'monster') out.spec.hp = Math.max(5, Math.min(60, Number(spec.hp) || 16));
       ok = true;
+    } else if (domain === 'job' && spec && slug(spec.key)) {
+      // A new way of living: need + yield are mandatory, words are short phrases.
+      const need = String(spec.need || '').toLowerCase();
+      const y = spec.yield || {};
+      if (['trees', 'rocks', 'wild', 'camp'].includes(need)) {
+        out.kind = 'create'; out.domain = 'job';
+        out.spec = {
+          key: spec.key, label: String(spec.label || spec.key).slice(0, 30),
+          verb: String(spec.verb || spec.key).slice(0, 24),
+          go: String(spec.go || ('going ' + spec.key)).slice(0, 40),
+          work: String(spec.work || spec.key).slice(0, 40),
+          back: String(spec.back || ('bringing ' + spec.key + ' home')).slice(0, 40),
+          need, ticks: Math.max(5, Math.min(120, Math.round(Number(spec.ticks) || 30))),
+          yield: {
+            food: Math.max(0, Math.min(10, Math.round(Number(y.food) || 0))),
+            wood: Math.max(0, Math.min(5, Math.round(Number(y.wood) || 0))),
+            stone: Math.max(0, Math.min(5, Math.round(Number(y.stone) || 0))),
+          },
+          hurtP: Math.max(0, Math.min(0.3, Number(spec.hurtP) || 0)),
+          hurtMin: Math.max(1, Math.min(8, Math.round(Number(spec.hurtMin) || 2))),
+          hurtMax: Math.max(1, Math.min(8, Math.round(Number(spec.hurtMax) || 4))),
+          tameP: Math.max(0, Math.min(0.5, Number(spec.tameP) || 0)),
+        };
+        ok = (out.spec.yield.food + out.spec.yield.wood + out.spec.yield.stone + out.spec.tameP) > 0;
+      }
+    } else if (domain === 'building' && spec && slug(spec.key)) {
+      const c = spec.cost || {}, e = spec.effect || {}, sh = spec.shape || {};
+      const form = String(sh.form || 'tower').toLowerCase();
+      if (['tower', 'wall', 'dome', 'spire', 'pit'].includes(form)) {
+        out.kind = 'create'; out.domain = 'building';
+        out.spec = {
+          key: spec.key, label: String(spec.label || spec.key).slice(0, 30),
+          cost: {
+            wood: Math.max(0, Math.min(30, Math.round(Number(c.wood) || 0))),
+            stone: Math.max(0, Math.min(30, Math.round(Number(c.stone) || 0))),
+          },
+          effect: {
+            house: Math.max(0, Math.min(6, Math.round(Number(e.house) || 0))),
+            guard: Math.max(0, Math.min(60, Math.round(Number(e.guard) || 0))),
+            aura: ['heal', 'scare'].includes(String(e.aura || '').toLowerCase()) ? String(e.aura).toLowerCase() : null,
+          },
+          shape: {
+            form, hue: Math.max(0, Math.min(360, Math.round(Number(sh.hue ?? 30)))),
+            height: Math.max(1, Math.min(3, Number(sh.height) || 1.5)),
+          },
+        };
+        ok = (out.spec.cost.wood + out.spec.cost.stone) > 0;
+      }
+    } else if (domain === 'tuning' && spec && typeof spec.key === 'string') {
+      const k = spec.key;
+      const v = Number(spec.value);
+      const RANGES = { // sane bounds per law — the Architect steers, the rails hold
+        eatAt: [200, 3000], starveAt: [500, 6000], starveDmg: [0.01, 0.5], oldAge: [20, 200], oldAgeP: [0, 0.001],
+        birthFood: [0, 40], birthP: [0.1, 1], birthCost: [0, 10], petBreedEvery: [100, 3000], petBreedP: [0.1, 1],
+        huntHurtP: [0, 0.5], huntHurtMin: [0, 10], huntHurtMax: [1, 15], petScrapP: [0, 0.01],
+        fightCooldown: [2, 30], monsterEvery: [10, 200], monsterMax: [0, 60],
+        refuseNeed: [20, 95], fearFlee: [30, 100],
+      };
+      if (k in RANGES && Number.isFinite(v)) {
+        out.kind = 'create'; out.domain = 'tuning';
+        out.spec = { key: k, value: Math.max(RANGES[k][0], Math.min(RANGES[k][1], v)), label: String(spec.label || k).slice(0, 40) };
+        ok = true;
+      }
+    } else if (domain === 'shape' && spec && slug(spec.kind)) {
+      const sh = spec.shape || {};
+      const body = String(sh.body || 'quad').toLowerCase(), ears = String(sh.ears || 'none').toLowerCase();
+      const tail = String(sh.tail || 'none').toLowerCase(), extra = String(sh.extra || 'none').toLowerCase();
+      const legs = Math.round(Number(sh.legs ?? 2));
+      if (['quad', 'long', 'round', 'tall'].includes(body) && ['none', 'round', 'long', 'horns', 'antlers'].includes(ears) &&
+          ['none', 'short', 'long'].includes(tail) && ['none', 'bristles', 'beard', 'tusks', 'glow'].includes(extra) &&
+          legs >= 0 && legs <= 4) {
+        out.kind = 'create'; out.domain = 'shape';
+        out.spec = {
+          kind: spec.kind, label: String(spec.label || spec.kind).slice(0, 40),
+          horror: !!spec.horror,
+          shape: {
+            body, legs, ears, tail, wings: !!sh.wings, extra,
+            size: Math.max(0.6, Math.min(1.6, Number(sh.size) || 1)),
+            hue: spec.shape.hue === undefined ? undefined : Math.max(0, Math.min(360, Math.round(Number(sh.hue)))),
+            light: Math.max(30, Math.min(85, Math.round(Number(sh.light) || 60))),
+          },
+        };
+        ok = true;
+      }
     }
     if (!ok) { delete out.kind; delete out.domain; delete out.spec; } // malformed creation → plain tweak
   }

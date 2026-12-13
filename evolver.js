@@ -153,6 +153,16 @@ async function grantCreation(idea, hooks) {
     detail = `custom wild ${spec.kind} (${spec.label})`;
   } else if (domain === 'monster') {
     detail = `custom monster ${spec.kind} (${spec.label}, hp ${spec.hp})`;
+  } else if (domain === 'job') {
+    if (!spec.yield || (spec.yield.food + spec.yield.wood + spec.yield.stone + (spec.tameP || 0)) <= 0) return { error: 'creation: job must yield something' };
+    detail = `custom job ${spec.key} (${spec.verb}, +${spec.yield.food || 0}f +${spec.yield.wood || 0}w +${spec.yield.stone || 0}s)`;
+  } else if (domain === 'building') {
+    if (!spec.cost || (spec.cost.wood + spec.cost.stone) <= 0) return { error: 'creation: building needs a cost' };
+    detail = `custom building ${spec.key} (${spec.label}, cost ${spec.cost.wood}w+${spec.cost.stone}s)`;
+  } else if (domain === 'tuning') {
+    detail = `retuned law ${spec.key} → ${spec.value}`;
+  } else if (domain === 'shape') {
+    detail = `custom shape for ${spec.kind} (${spec.shape.body}, ${spec.shape.legs} legs${spec.shape.wings ? ', wings' : ''})`;
   } else return { error: `creation: unknown domain ${domain}` };
   const res = await hooks.grantCustom(domain, spec);
   if (!res || res.error) return { error: 'creation: ' + ((res && res.error) || 'server refused') };
