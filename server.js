@@ -20,6 +20,11 @@ const SAVE_PATH = process.env.SMOKE_STATE || path.join(__dirname, 'state.json');
 const MAX_CATCHUP = 100000;    // max missed ticks to fast-forward (~5.5 h)
 const LOG_KEEP = 500;          // log entries kept in memory / save file
 const LOG_SEND = 200;          // entries sent to a newly connected viewer
+const DIARY_KEEP = 30;         // diary entries kept per being (oldest fade)
+const DIARY_SEND = 6;          // newest entries per writer sent to a viewer
+const DIARY_WRITERS_SEND = 12; // how many recent writers ride the snapshot
+const MEMORIAL_KEEP = 60;      // diaries of the dead kept in S.memorial (oldest forgotten first)
+const MEMORIAL_SEND = 8;       // most recent dead sent to a viewer per snapshot
 
 const W = 800, H = 500;
 const HOME = { x: 400, y: 250 };
@@ -261,6 +266,7 @@ function newGame() {
     brainWeights: null, brainNote: null, brainDay: 0,
     eco: null, orders: null, // council outputs; null = coded defaults
     wishes: [], lastWishAt: 0, // the living's asks; the Architect may grant them in code
+    memorial: [], diaryFeed: [], // 📖 the dead stay read (laid to rest, cap MEMORIAL_KEEP) + recent voices
     custom: { weapons: {}, wild: [], monsters: [], tuning: {}, jobs: {}, buildings: {}, shapes: {} },
     structures: [], // wished buildings standing in the world (wall, watchtower, well…)
     presence: freshPresence(), // 👁 what the village knows about YOU (survives collapse)
@@ -395,6 +401,77 @@ function markPresence(kind = 'tick', label = '') { // viewer heartbeats call thi
  * FREEWILL=off: drives still steer, AI instinct never consulted. */
 function freshDrives() {
   return { hunger: rnd(0, 40), lonely: rnd(0, 40), weary: rnd(0, 30), fear: 0, curious: rnd(20, 60) };
+}
+/* ---------------- diaries: every living thing keeps its own log ----------------
+ * No templates, no topics, no prompts-from-a-list. Each being owns a `diary`
+ * array of { day, text }. A writer is asked (brain.diaryVoice) with nothing
+ * but world-facts — who it is, what happened to it lately, what it wrote
+ * before — and decides itself what to write: a thought, a wish, something it
+ * made, a plan, a grief, anything. Writing is voluntary and sparse; most
+ * ticks, nobody writes. Old entries fade (DIARY_KEEP).
+ * Death does NOT erase: when a being with words dies, its diary is laid in
+ * S.memorial — { writer, kind, fromDay, toDay, cause, entries[] } — which
+ * survives saves AND total collapse (the fallen village's words outlive it).
+ * Capped (MEMORIAL_KEEP diaries) so the save file can't bloat; the oldest
+ * dead are forgotten first. No AI key = no diaries; the coded world simply
+ * has no words. */
+function diaryOf(e) { // every being grows a diary on first touch, old saves included
+  if (!Array.isArray(e.diary)) e.diary = [];
+  return e.diary;
+}
+function diaryName(e, kind, fallback) {
+  if (e && e.name) return e.name;
+  return fallback || (kind === 'monster' ? 'a ' + ((e && e.kind) || 'beast')
+    : kind === 'wild' ? 'a wild ' + ((e && e.kind) || 'animal')
+    : kind === 'pet' ? 'a pet' : 'someone');
+}
+function diaryLayToRest(e, kind, cause) {
+  // Death archive: a being with words leaves its diary behind. Never throws.
+  try {
+    if (!e || !Array.isArray(e.diary) || !e.diary.length) return;
+    if (!Array.isArray(S.memorial)) S.memorial = [];
+    const key = e.id != null ? `${kind}:${e.id}` : null;
+    if (key) {
+      if (S.memorial.some(m => m.key === key)) return; // already laid to rest
+    } else if (S.memorial.some(m => m.writer === diaryName(e, kind) && m.kind === kind &&
+      JSON.stringify(m.entries) === JSON.stringify(e.diary.slice(-DIARY_KEEP)))) return;
+    S.memorial.push({
+      key, writer: diaryName(e, kind), kind,
+      fromDay: e.diary[0].day, toDay: dayNum(),
+      cause: String(cause || 'the world moved on').slice(0, 120),
+      entries: e.diary.slice(-DIARY_KEEP).map(d => ({ day: d.day, text: d.text })),
+    });
+    while (S.memorial.length > MEMORIAL_KEEP) S.memorial.shift(); // oldest dead forgotten first
+  } catch (_) { /* the dead never break the living */ }
+}
+function diaryRemember(e, what) { // the world notes what happened to a being — its future entries may recall it
+  if (!e || typeof e !== 'object') return;
+  if (!Array.isArray(e.happened)) e.happened = [];
+  e.happened.push(String(what).slice(0, 120));
+  if (e.happened.length > 6) e.happened = e.happened.slice(-6);
+}
+function diaryWrite(e, kind, name, whoFacts) {
+  // Voluntary + sparse: one writer per call at most, and only when the words come.
+  // Never throws, never blocks. Returns a promise that resolves true when written.
+  if (!freewillOn() || brainQuiet()) return Promise.resolve(false);
+  if (!e || e.diaryCool > S.t) return Promise.resolve(false); // each being rests between entries
+  const diary = diaryOf(e);
+  const memory = diary.slice(-4).map(d => `day ${d.day}: ${d.text}`);
+  return brain.diaryVoice({ kind, name, ...whoFacts, memory }).then(text => {
+    if (!text) { e.diaryCool = S.t + rndi(DAY / 2, DAY); return false; } // no words today — rest a while
+    diary.push({ day: dayNum(), text });
+    if (diary.length > DIARY_KEEP) diary.splice(0, diary.length - DIARY_KEEP);
+    e.happened = []; // told in its own words now — the prompt-list clears
+    e.diaryCool = S.t + rndi(DAY, DAY * 3); // a being writes every ~1–3 days
+    diaryTouch(name || kind, kind);
+    return true;
+  }).catch(() => false);
+}
+function diaryTouch(writer, kind) { // snapshot rides the most recent voices
+  if (!Array.isArray(S.diaryFeed)) S.diaryFeed = [];
+  S.diaryFeed = S.diaryFeed.filter(d => d.writer !== writer);
+  S.diaryFeed.push({ writer, kind, day: dayNum() });
+  if (S.diaryFeed.length > DIARY_WRITERS_SEND * 2) S.diaryFeed = S.diaryFeed.slice(-DIARY_WRITERS_SEND * 2);
 }
 function ensureSoul(e) { // every living thing gets drives + mood, old saves included
   if (!e.drives) e.drives = freshDrives();
@@ -577,6 +654,7 @@ function raiseStructure(b, v) {
   if (b.effect && b.effect.guard) fx.push(`+${b.effect.guard} guard range`);
   if (b.effect && b.effect.aura) fx.push(`${b.effect.aura} aura`);
   log(`${v ? v.name : 'The village'} raised a ${b.label}!${fx.length ? ' (' + fx.join(', ') + ')' : ''} The skyline changes.`);
+  if (v) diaryRemember(v, `helped raise a ${b.label}`);
 }
 
 function targetOf(job) {
@@ -613,9 +691,11 @@ function finishCustomJob(v, def) {
       const pet = mkPet(tgt.x, tgt.y);
       S.pets.push(pet);
       log(`${v.name} ${def.verb || 'befriended'} a wild ${tgt.kind}! Meet ${pet.name}.`);
+      diaryRemember(v, `${def.verb || 'befriended'} a wild ${tgt.kind} named ${pet.name}`);
       garnish('tame', v.name); refillNames();
       v.job = null; v.task = 'looking for work'; return;
     }
+    diaryLayToRest(tgt, 'wild', `caught by ${v.name} for food`);
     log(`${v.name} ${def.verb || 'caught'} a ${tgt.kind} (+${y.food || 0} food).`);
   }
   job.carry = { food: y.food || 0, wood: y.wood || 0, stone: y.stone || 0 };
@@ -653,12 +733,14 @@ function doJob(v) {
       else if (job.kind === 'stone') { tgt.charges--; job.carry = { stone: 2 }; }
       else if (job.kind === 'hunt') {
         S.wild = S.wild.filter(a => a.id !== job.id);
+        diaryLayToRest(tgt, 'wild', `hunted by ${v.name} for the storehouse`);
         job.carry = { food: 6 };
         log(`${v.name} hunted a ${tgt.kind} and hauled home 6 food.`);
-        if (Math.random() < T('huntHurtP')) { v.hp -= rnd(T('huntHurtMin'), T('huntHurtMax')); log(`${v.name} was hurt while hunting!`); }
+        if (Math.random() < T('huntHurtP')) { v.hp -= rnd(T('huntHurtMin'), T('huntHurtMax')); log(`${v.name} was hurt while hunting!`); diaryRemember(v, 'was hurt while hunting'); }
       } else if (job.kind === 'tame') {
         // Taming is a heart, not a job: wild animals AND monsters can be
         // tamed. A tamed monster keeps its claws but turns them outward.
+        // Taming is NOT death — the being lives on as a pet, diary intact.
         const wasMonster = S.monsters.some(m => m.id === job.id);
         S.wild = S.wild.filter(a => a.id !== job.id);
         S.monsters = S.monsters.filter(m => m.id !== job.id);
@@ -667,10 +749,12 @@ function doJob(v) {
           pet.kind = tgt.kind; pet.tamedMonster = true; pet.hp = Math.ceil(tgt.hp);
           S.pets.push(pet);
           log(`${v.name} did the impossible — tamed a ${tgt.kind}! It pads after them now, eyes on the dark.`);
+          diaryRemember(v, `tamed a ${tgt.kind} — the impossible, done`);
         } else {
           const pet = mkPet(tgt.x, tgt.y);
           S.pets.push(pet);
           log(`${v.name} tamed a wild ${tgt.kind}! Meet ${pet.name}.`);
+          diaryRemember(v, `tamed a wild ${tgt.kind} named ${pet.name}`);
         }
         garnish('tame', v.name);
         refillNames();
@@ -712,6 +796,7 @@ function finishJob(v) { // craft / build complete at camp
     S.wood -= (c.wood || 0); S.stone -= (c.stone || 0);
     S.spare[w] = (S.spare[w] || 0) + 1;
     log(`${v.name} crafted a ${(weaponDef(w) || { label: w }).label}.`);
+    diaryRemember(v, `crafted a ${(weaponDef(w) || { label: w }).label}`);
   } else { // build: hut by default, or any wished structure with its own cost
     const b = ((S.custom.buildings) || {})[job.building];
     if (job.building && !b) { v.job = null; v.task = 'looking for work'; return; } // retired by a later wish
@@ -776,6 +861,7 @@ function upkeep() {
       S.villagers.push(baby);
       S.stats.births++;
       log(`${parent.name} gave birth to little ${baby.name}!`);
+      diaryRemember(parent, `gave birth to little ${baby.name}`);
       garnish('birth', baby.name);
       refillNames();
     }
@@ -823,7 +909,7 @@ function upkeep() {
 /* ---------------- villagers ---------------- */
 function eatAndAge(v) {
   v.age++; v.hunger++;
-  if (v.age === DAY) { v.grown = true; log(`${v.name} has grown up and can now work!`); }
+  if (v.age === DAY) { v.grown = true; log(`${v.name} has grown up and can now work!`); diaryRemember(v, 'grew up and can work now'); }
   if (v.hunger > T('eatAt') && S.food > 0) { S.food--; v.hunger = 0; }
   else if (v.hunger > T('starveAt') && S.food <= 0) { v.hp -= T('starveDmg'); } // starvation
   const ageDays = v.age / DAY;
@@ -932,8 +1018,10 @@ function villagerTick(v) {
         foe.hp -= wpn.dmg * rnd(0.7, 1.3) * (1 + vigil);
         if (foe.hp <= 0) {
           S.monsters = S.monsters.filter(m => m.id !== foe.id);
+          diaryLayToRest(foe, 'monster', `slain by ${v.name} defending the fire`);
           S.stats.kills++;
           log(`${v.name} slew the ${foe.kind}!` + (vigil ? ' For the watcher.' : ''));
+          diaryRemember(v, `slew a ${foe.kind} defending the fire`);
           garnish('kill', v.name);
         } else if (Math.random() < wpn.breakP) {
           log(`${v.name}'s ${wpn.label} broke in the fight!`);
@@ -957,12 +1045,18 @@ function petDefenseTick(p) {
     foe.hp -= rnd(1, 3);
     if (foe.hp <= 0) {
       S.monsters = S.monsters.filter(m => m.id !== foe.id);
+      diaryLayToRest(foe, 'monster', `torn out by ${p.name || 'a pet'} defending the fire`);
       S.stats.kills++;
       log(`${p.name || 'A pet'} the ${p.kind || 'beast'} tore out the ${foe.kind}'s throat! The fire howls.`);
+      diaryRemember(p, `tore out a ${foe.kind}'s throat defending the fire`);
       garnish('kill', p.name || 'a pet');
     } else if (Math.random() < 0.15) {
       p.hp -= rnd(2, 5); // monsters bite back
-      if (p.hp <= 0) { S.pets = S.pets.filter(x => x.id !== p.id); log(`${p.name || 'A pet'} died defending the fire!`); }
+      if (p.hp <= 0) {
+        S.pets = S.pets.filter(x => x.id !== p.id);
+        diaryLayToRest(p, 'pet', 'died defending the fire from the dark');
+        log(`${p.name || 'A pet'} died defending the fire!`);
+      }
     }
   } else moveToward(p, foe.x, foe.y, 1.8);
   return true;
@@ -984,8 +1078,10 @@ function monsterTick(m) {
           foe.hp -= rnd(2, 6);
           if (foe.hp <= 0) {
             S.monsters = S.monsters.filter(x => x.id !== foe.id);
+            diaryLayToRest(foe, 'monster', `slain by a turned ${m.kind} guarding the fire`);
             S.stats.kills++;
             log(`The turned ${m.kind} slew its own kin! The villagers stare — then cheer.`);
+            diaryRemember(m, `turned on its own kin to guard the fire`);
             garnish('kill', 'the turned one');
           }
         }
@@ -1021,6 +1117,7 @@ function monsterTick(m) {
         prey.loggedDeath = true;
         S.stats.deaths++;
         log(`${prey.name} was slain by a ${m.kind}!` + (staredAt.has(prey.id) ? ' You were looking right at them.' : ''));
+        diaryLayToRest(prey, 'villager', `slain by a ${m.kind}`);
         garnish('death', prey.name);
       }
     }
@@ -1076,13 +1173,45 @@ function tick() {
         `a free wild ${one.kind || 'animal'}`, 'grazing the forest edge');
     }
   }
-  // deaths (hunt injuries, starvation, age outside combat)
+  // diaries: each evening, one living thing may write (fire-and-forget).
+  // Who: rotated by tick so quota stays flat — a villager, a pet, rarely
+  // a wild animal or a monster. What: entirely its own (diaryVoice gets only
+  // world-facts; the entry's topic is the writer's choice). DIARIES=off
+  // disables the words; the world runs on either way.
+  if (process.env.DIARIES !== 'off' && freewillOn() && !brainQuiet() && S.t % 25 === 7) {
+    const adults = S.villagers.filter(v => v.age >= DAY);
+    const cands = [...adults, ...S.pets];
+    if (S.wild.length && Math.random() < 0.15) cands.push(pick(S.wild));
+    if (S.monsters.length && Math.random() < 0.15) cands.push(pick(S.monsters));
+    const one = cands.length ? cands[(S.t >> 2) % cands.length] : null;
+    if (one) {
+      if (one.age !== undefined) diaryWrite(one, 'villager', one.name, {
+        trait: one.trait, task: one.task, weapon: one.weapon, mood: one.mood, wont: one.wont,
+        day: dayNum(), night: S.night, pop: S.villagers.length,
+        food: Math.floor(S.food), deaths: S.stats.deaths, happened: one.happened || [],
+      });
+      else if (S.pets.includes(one)) diaryWrite(one, 'pet', one.name || 'a pet', {
+        sub: one.kind || 'animal', day: dayNum(), night: S.night, pop: S.villagers.length,
+        food: Math.floor(S.food), deaths: S.stats.deaths, happened: one.happened || [],
+      });
+      else if (S.monsters.includes(one)) diaryWrite(one, 'monster', 'a ' + (one.kind || 'beast'), {
+        sub: one.kind || 'beast', day: dayNum(), night: S.night, pop: S.villagers.length,
+        food: Math.floor(S.food), deaths: S.stats.deaths, happened: one.happened || [],
+      });
+      else diaryWrite(one, 'wild', 'a wild ' + (one.kind || 'animal'), {
+        sub: one.kind || 'animal', day: dayNum(), night: S.night, pop: S.villagers.length,
+        food: Math.floor(S.food), deaths: S.stats.deaths, happened: one.happened || [],
+      });
+    }
+  }
+  // deaths (hunt injuries, starvation, age outside combat) — diaries are kept
   for (const v of S.villagers) {
     if (v.hp <= 0 && !v.loggedDeath) {
       v.loggedDeath = true;
       S.stats.deaths++;
       log((v.diedOfAge ? `${v.name} died peacefully at a ripe old age.` : `${v.name} has died!`)
         + (staredAt.has(v.id) && !v.diedOfAge ? ' You were looking right at them.' : ''));
+      diaryLayToRest(v, 'villager', v.diedOfAge ? 'died peacefully at a ripe old age' : 'died');
     }
   }
   S.villagers = S.villagers.filter(v => v.hp > 0);
@@ -1094,13 +1223,16 @@ function tick() {
       if (Math.random() < T('petScrapP')) S.food++; // the odd scraps pets dig up
     }
   }
-  // collapse: everyone died -> fresh settlement, keep log + stats + AWARENESS (it remembers you)
+  // collapse: everyone died -> fresh settlement, keep log + stats + AWARENESS + MEMORIAL (it remembers you)
   if (!S.villagers.length) {
     const stats = S.stats, logs = S.logs, used = S.usedNames;
     const t = S.t, bw = S.brainWeights, bn = S.brainNote, bd = S.brainDay;
     const presence = S.presence || freshPresence();
+    const memorial = Array.isArray(S.memorial) ? S.memorial : []; // the dead stay dead, and stay READ
+    const diaryFeed = Array.isArray(S.diaryFeed) ? S.diaryFeed : [];
     newGame();
     S.t = t; S.stats = stats; S.logs = logs; S.usedNames = used; S.presence = presence;
+    S.memorial = memorial; S.diaryFeed = diaryFeed;
     S.brainWeights = bw; S.brainNote = bn; S.brainDay = bd; namePool = [];
     // eco/orders reset to coded defaults on collapse — the council re-learns
     brain.remember('The village fell and settlers started over. Avoid whatever led to this.', 'collapse');
@@ -1200,17 +1332,65 @@ function snapshot() {
       hp: Math.max(0, Math.ceil(v.hp)), weapon: v.weapon, task: v.task,
       trait: v.trait || null, gazing: !!(v.gazeUntil && S.t < v.gazeUntil),
       mood: v.mood || 'calm', wont: v.wont || null, // free will: visible heart
+      diary: (Array.isArray(v.diary) ? v.diary.slice(-DIARY_SEND) : []).map(diaryEntry),
     })),
     trees: S.trees.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), charges: t.charges })),
     rocks: S.rocks.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), charges: t.charges })),
-    wild: S.wild.map(a => ({ kind: a.kind, x: Math.round(a.x), y: Math.round(a.y) })),
-    petList: S.pets.map(p => ({ name: p.name, kind: p.kind, x: Math.round(p.x), y: Math.round(p.y), tamedMonster: !!p.tamedMonster })),
-    monsterList: S.monsters.map(m => ({ kind: m.kind, x: Math.round(m.x), y: Math.round(m.y), hp: Math.ceil(m.hp) })),
+    wild: S.wild.map(a => ({ kind: a.kind, x: Math.round(a.x), y: Math.round(a.y),
+      diary: (Array.isArray(a.diary) ? a.diary.slice(-1) : []).map(diaryEntry) })),
+    petList: S.pets.map(p => ({ name: p.name, kind: p.kind, x: Math.round(p.x), y: Math.round(p.y), tamedMonster: !!p.tamedMonster,
+      diary: (Array.isArray(p.diary) ? p.diary.slice(-2) : []).map(diaryEntry) })),
+    monsterList: S.monsters.map(m => ({ kind: m.kind, x: Math.round(m.x), y: Math.round(m.y), hp: Math.ceil(m.hp),
+      diary: (Array.isArray(m.diary) ? m.diary.slice(-2) : []).map(diaryEntry) })),
     structures: (S.structures || []).map(s => ({ kind: s.kind, label: s.label, x: s.x, y: s.y, by: s.by })),
     shapes: { ...(S.custom.shapes || {}) }, // silhouette specs the living wished into being
     tuning: { ...(S.custom.tuning || {}) }, // the living's own laws, visible
     jobs: Object.keys((S.custom.jobs) || {}), buildings: Object.keys((S.custom.buildings) || {}),
+    // 📖 diaries: the most recent voices, newest entry each — full diaries ride
+    // the per-being rows below; the feed tells the viewer who has written.
+    // memorial: diaries of the dead — the village forgets no words now.
+    diaries: diarySnapshot(),
+    memorial: Array.isArray(S.memorial)
+      ? S.memorial.slice(-MEMORIAL_SEND).map(m => ({
+          writer: m.writer, kind: m.kind, fromDay: m.fromDay, toDay: m.toDay,
+          cause: m.cause, entries: (m.entries || []).slice(-DIARY_SEND).map(diaryEntry),
+        }))
+      : [],
   };
+}
+
+/* 📖 Diary snapshot: recent writers (newest entry each) + newest entries on
+ * every villager/pet/monster/wild row. Capped so one snapshot stays small:
+ * DIARY_WRITERS_SEND writers × 1 entry in the feed, DIARY_SEND entries on
+ * the slowest rows (pets/monsters/wild carry 1–2). Villagers carry more —
+ * they are the ones you talk to. */
+function diaryEntry(d) { return { day: d.day, text: d.text }; }
+function diarySnapshot() {
+  const out = [];
+  try {
+    const feed = (Array.isArray(S.diaryFeed) ? S.diaryFeed : []).slice(-DIARY_WRITERS_SEND);
+    for (const f of feed) {
+      const e = findBeing(f.writer, f.kind);
+      if (!e || !Array.isArray(e.diary) || !e.diary.length) continue;
+      const last = e.diary[e.diary.length - 1];
+      out.push({ writer: f.writer, kind: f.kind, day: last.day, text: last.text });
+    }
+  } catch (_) { /* a broken diary never breaks the snapshot */ }
+  return out.slice(-DIARY_WRITERS_SEND);
+}
+function findBeing(writer, kind) {
+  if (!writer) return null;
+  if (kind === 'villager' || !kind) {
+    const v = S.villagers.find(v => v.name === writer);
+    if (v) return v;
+  }
+  if (kind === 'pet' || !kind) {
+    const p = S.pets.find(p => (p.name || 'a pet') === writer);
+    if (p) return p;
+  }
+  // monsters + wild have no stable names — match by kind label
+  const label = String(writer).replace(/^a (wild |tame )?/, '');
+  return S.monsters.find(m => m.kind === label) || S.wild.find(a => a.kind === label) || null;
 }
 
 /* ---------------- persistence ---------------- */
@@ -1232,6 +1412,9 @@ function load() {
   S = raw;
   // Migration: saves predating the living-world registries gain them empty —
   // the base tables carry on; wishes will fill the custom shelves.
+  if (!Array.isArray(S.diaryFeed)) S.diaryFeed = []; // 📖 recent diary writers; empty = no one has written yet
+  if (!Array.isArray(S.memorial)) S.memorial = []; // 📖 diaries of the dead; empty = no one mourned yet
+  else if (S.memorial.length > MEMORIAL_KEEP) S.memorial = S.memorial.slice(-MEMORIAL_KEEP);
   if (!S.custom || typeof S.custom !== 'object') S.custom = { weapons: {}, wild: [], monsters: [] };
   if (!S.custom.weapons || typeof S.custom.weapons !== 'object') S.custom.weapons = {};
   if (!Array.isArray(S.custom.wild)) S.custom.wild = [];
@@ -1242,6 +1425,18 @@ function load() {
   if (!S.custom.buildings || typeof S.custom.buildings !== 'object') S.custom.buildings = {};
   if (!S.custom.shapes || typeof S.custom.shapes !== 'object') S.custom.shapes = {};
   if (!S.structures || !Array.isArray(S.structures)) S.structures = [];
+  // 📖 Diary migration: cap any overgrown diaries from an older build; drop
+  // happened-lists (prompt context only — rebuilt by life, never saved big).
+  try {
+    for (const list of [S.villagers, S.pets, S.wild, S.monsters]) {
+      for (const e of (list || [])) {
+        if (Array.isArray(e.diary) && e.diary.length > DIARY_KEEP) e.diary = e.diary.slice(-DIARY_KEEP);
+        if (Array.isArray(e.happened) && e.happened.length > 6) e.happened = e.happened.slice(-6);
+      }
+    }
+    if (Array.isArray(S.diaryFeed) && S.diaryFeed.length > DIARY_WRITERS_SEND * 2)
+      S.diaryFeed = S.diaryFeed.slice(-DIARY_WRITERS_SEND * 2);
+  } catch (_) { /* a broken diary never breaks a load */ }
   const missedMs = Date.now() - (raw.savedAt || Date.now());
   const missed = Math.min(MAX_CATCHUP, Math.floor(missedMs / (1000 / TPS)));
   pendingLogs = [];
@@ -1495,7 +1690,10 @@ function grantCustom(domain, spec) {
     if (domain === 'wild') {
       if (wildKinds().includes(spec.kind)) return { error: `${spec.kind} already roams` };
       S.custom.wild.push({ kind: spec.kind, label: spec.label });
-      customRollback = () => { S.custom.wild = S.custom.wild.filter(w => w.kind !== spec.kind); S.wild = S.wild.filter(a => a.kind !== spec.kind); };
+      customRollback = () => {
+        for (const a of S.wild.filter(a => a.kind === spec.kind)) diaryLayToRest(a, 'wild', `the ${spec.label}s were unmade — wished out of the world`);
+        S.custom.wild = S.custom.wild.filter(w => w.kind !== spec.kind); S.wild = S.wild.filter(a => a.kind !== spec.kind);
+      };
       const p = freeSpot();
       S.wild.push({ id: S.nextId++, kind: spec.kind, x: p.x, y: p.y, tx: p.x, ty: p.y, retarget: 0 });
       log(`🌟 The world itself answers: ${spec.label}s roam the forest now. The first one steps out of the treeline.`);
@@ -1504,7 +1702,10 @@ function grantCustom(domain, spec) {
     if (domain === 'monster') {
       if (monsterKinds().includes(spec.kind)) return { error: `${spec.kind} already hunts` };
       S.custom.monsters.push({ kind: spec.kind, label: spec.label, hp: spec.hp });
-      customRollback = () => { S.custom.monsters = S.custom.monsters.filter(m => m.kind !== spec.kind); S.monsters = S.monsters.filter(m => m.kind !== spec.kind); };
+      customRollback = () => {
+        for (const m of S.monsters.filter(m => m.kind === spec.kind)) diaryLayToRest(m, 'monster', `the ${spec.label}s were unmade — wished out of the world`);
+        S.custom.monsters = S.custom.monsters.filter(m => m.kind !== spec.kind); S.monsters = S.monsters.filter(m => m.kind !== spec.kind);
+      };
       log(`🌟 The dark itself answers: ${spec.label}s hunt the night now. The villagers shiver without knowing why.`);
       return {};
     }

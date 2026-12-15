@@ -565,6 +565,49 @@ async function instinct(who) {
   return { urge, tone };
 }
 
+/* ---- 6d. Diaries: every living thing keeps its own log, in its own voice.
+ * NOTHING is hardcoded — the caller passes only world-facts (who the being
+ * is, what surrounds it, what recently happened to it, what it wrote
+ * before). The being decides what the entry is ABOUT: a thought, a wish, a
+ * thing it made or wants to make, a plan, a grief, a joy, a question for
+ * the sky — anything it likes. Reply is free prose, 1–3 short sentences.
+ * The modern-world filter stays (the village is medieval); everything else
+ * is the being's own choice, including writing nothing (null). ---- */
+const DIARY_MODERN = /coin|money|electric|gun|car|phone|computer|internet|king|knight|dragon|wizard|magic|code|server|prompt|AI|model|evol|patch|restart|function|robot|token|crypto|bitcoin|password|login/i;
+async function diaryVoice(who) {
+  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  const kindLine =
+    who.kind === 'villager'
+      ? `You are ${who.name}, an adult villager in a tiny medieval forest village (no money, no electricity, no modern things, no magic). ` +
+        `Trait: ${who.trait || 'quiet and watchful'}. You do: ${who.task || 'whatever the day asks'}${who.weapon ? ', holding a ' + who.weapon : ', unarmed'}. ` +
+        `You feel ${who.mood || 'calm'}${who.wont ? '; your heart wants: ' + who.wont : ''}.`
+      : who.kind === 'pet'
+        ? `You are ${who.name}, a tame ${who.sub} living with villagers around a campfire. You understand love and hunger and fear, in your animal way.`
+        : who.kind === 'monster'
+          ? `You are a ${who.sub}, a hungry creature of the dark forest. The villagers huddle around a bright painful fire ` +
+            `holding sharp sticks, and you cannot reach them. You think in hunger and longing, in your own dark way.`
+          : `You are a free wild ${who.sub || 'animal'} of the forest. You know grass and water and fear and sky.`;
+  const worldLine =
+    `It is day ${who.day}${who.night ? ' (night, monsters prowl — the village holds its breath)' : ''}; ` +
+    `${who.pop} villagers, food ${who.food}, ${who.deaths} dead so far. ` +
+    (who.happened && who.happened.length ? `Lately: ${who.happened.join('; ')}. ` : `Nothing unusual lately. `) +
+    (who.memory && who.memory.length
+      ? `Your diary so far (your own past words — stay yourself, don't repeat yourself):\n${who.memory.join('\n')}\n`
+      : `You have never written before. `);
+  const { text } = await chatSmart(
+    kindLine + '\n' + worldLine +
+    `You keep a private diary. Write today's entry — anything YOU want: a thought, a feeling, a wish for something ` +
+    `that does not exist yet, something you made or want to make, a plan, a memory, a question for the sky. ` +
+    `It is YOURS: no one told you what to write about. ` +
+    `1–3 short sentences, in character, plain medieval village life. No modern things, no magic, no code, no meta talk. ` +
+    `Reply with ONLY the entry — no quotes, no "dear diary", no explanation.`,
+    { maxTokens: 180, temperature: 1.0, timeoutMs: 25000 });
+  const clean = (text || '').replace(/^["']|["']$/g, '').split('\n').filter(l => l.trim()).join(' ').trim().slice(0, 400);
+  if (!clean || clean.length < 8) return null;
+  if (DIARY_MODERN.test(clean)) return null;
+  return clean;
+}
+
 /* ---- sub-brains: small specialists that run on their own timers ----
  * Each keeps its own last-run state in memory.subbrains and writes lessons.
  * All fail safe: null/throw means "keep the coded behavior". */
@@ -629,8 +672,12 @@ async function architect(summary, evoHistory, wishes) { // proposes NEW features
     (wishes && wishes.length
       ? `If you adopt a wish, set "grantedTo" to its speaker's name and shape the title around the wish. `
       : ``) +
-    `Otherwise propose ONE small concrete feature or balance tweak not recently attempted ` +
-    `(examples: farming, walls, fishing, seasons, family lines, market, well, watchtower, medicine, festivals). ` +
+    `Otherwise propose ONE small concrete redesign not recently attempted ` +
+    `(examples: farming, walls, fishing, seasons, family lines, market, well, watchtower, medicine, festivals — ` +
+    `or deeper: rewrite how personalities work in brain.js, how the evolver judges patches, how nights are paced). ` +
+    `OPEN REWRITE: you may target ANY code file — "file" is one of server.js (sim rules), public/index.html (viewer), ` +
+    `brain.js (the council's own mind — personalities, wishes, instincts, strategy), evolver.js (how evolution itself works), ` +
+    `watchdog.js / start.sh (supervision). Pick the file where the change belongs. ` +
     `CREATION WISHES (new kind — highest calling): a wish may ask for something that does not exist yet. ` +
     `Grant it with kind:"create" and a domain + spec. Domains:\n` +
     `weapon {key,name,dmg 1-30,range 5-200,breakP 0.01-0.3,cost:{wood 0-10,stone 0-10}, non-zero} · ` +
@@ -653,14 +700,16 @@ async function architect(summary, evoHistory, wishes) { // proposes NEW features
     `or {"title":"Pip dreams of rabbits that glow","idea":"...","area":"sim","grantedTo":"Pip","kind":"create",` +
     `"domain":"wild","spec":{"kind":"moonrabbit","label":"moonrabbit"}}. ` +
     `Keep keys/kinds lowercase letters only, names short. Only ONE creation per reply. ` +
-    `{"title":"under 8 words","idea":"one paragraph: what to add and why","area":"sim or viewer","grantedTo":"speaker name if adopting a wish, else null",` +
+    `{"title":"under 8 words","idea":"one paragraph: what to add and why","area":"sim or viewer","file":"server.js|public/index.html|brain.js|evolver.js|watchdog.js|start.sh (omit = auto by area)","grantedTo":"speaker name if adopting a wish, else null",` +
     `"kind":"tweak or create","domain":"weapon|wild|monster|job|building|tuning|shape (create only)","spec":"object (create only)"}`,
     { maxTokens: 400, temperature: 0.9, timeoutMs: 45000 });
   const j = extractJson(text);
   if (!j || !j.title || !j.idea) return null;
+  const FILES = ['server.js', 'public/index.html', 'brain.js', 'evolver.js', 'watchdog.js', 'start.sh'];
   const out = {
     title: String(j.title).slice(0, 80), idea: String(j.idea).slice(0, 600),
     area: String(j.area || 'sim').toLowerCase().includes('view') ? 'viewer' : 'sim',
+    file: FILES.includes(String(j.file || '')) ? String(j.file) : null, // coder falls back to area when null
     grantedTo: j.grantedTo && String(j.grantedTo).length > 1 ? String(j.grantedTo).slice(0, 40) : null,
   };
   // Creation wish: validate the spec shape now so the evolver can trust it.
@@ -794,5 +843,5 @@ function orCoolingShort() {
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
   memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatBL, chatGroq, chatSmart, COUNCIL,
-  addressYou, converse, wishVoice, instinct, orCoolingShort, OR_MODELS,
+  addressYou, converse, wishVoice, instinct, diaryVoice, orCoolingShort, OR_MODELS,
 };

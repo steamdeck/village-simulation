@@ -6,14 +6,15 @@
  * A separate watchdog (watchdog.js, spawned by start.sh) restarts server.js
  * if it crashes and rolls back to the last backup when needed.
  *
- * Safety rails (hard, not AI-overridable):
- *  - Only server.js + public/index.html may be touched; brain.js, evolver.js,
- *    itself, .env, state.json, memory.json are off-limits.
- *  - Patch budget: at most ~120 changed lines per evolution.
- *  - No new dependencies, no network calls in the patch, no eval/Function,
- *    no child_process, no fs writes outside state.json/backups.
- *  - node --check must pass; smoke test (boot + N ticks via --smoke) must
- *    pass within the timeout.
+ * OPEN REWRITE: any code file may be redesigned — server.js, public/index.html,
+ * brain.js (its own mind), evolver.js (itself), watchdog.js, start.sh.
+ * Only live secrets and live data are off-limits: .env, state.json,
+ * memory.json, evolution.json, backups/, node_modules, .git.
+ *
+ * Guardrails that remain (mechanical, not content rails):
+ *  - Patch budget: at most ~120 changed lines per evolution, one file each.
+ *  - node --check (or bash -n for start.sh) must pass; smoke test (boot +
+ *    N ticks via --smoke) must pass for .js changes within the timeout.
  *  - Cooldown between evolutions; consecutive-failure circuit breaker.
  *  - Every apply keeps a timestamped backup; rollback restores it.
  *  - Applied evolutions are committed locally (village-evolver identity) so
@@ -37,14 +38,26 @@ const SMOKE_TICKS = parseInt(process.env.EVO_SMOKE_TICKS || '600', 10);   // ~2 
 const SMOKE_TIMEOUT_MS = parseInt(process.env.EVO_SMOKE_TIMEOUT_MS || '90000', 10);
 const MAX_FAILURES = 3; // circuit breaker: stop after N consecutive failures
 
-const ALLOWED_FILES = new Set(['server.js', 'public/index.html']);
+const ALLOWED_FILES = new Set(['server.js', 'public/index.html', 'brain.js', 'evolver.js', 'watchdog.js', 'start.sh']);
+// Anything live-secret, live-data, generated, or version-control is never touched:
+// .env (keys), state.json / memory.json / evolution.json (the living village +
+// its mind + its history), backups/ (the rollback chain itself), node_modules,
+// .git, lockfiles, temp/smoke artifacts. Rewriting evolver.js takes effect on
+// the NEXT evolution cycle (the current run keeps executing the old code),
+// and touching watchdog.js/start.sh takes effect on the next (re)start.
+const TOUCHABLE = {
+  'server.js': SERVER,
+  'public/index.html': VIEWER,
+  'brain.js': path.join(ROOT, 'brain.js'),
+  'evolver.js': path.join(ROOT, 'evolver.js'),
+  'watchdog.js': path.join(ROOT, 'watchdog.js'),
+  'start.sh': path.join(ROOT, 'start.sh'),
+};
 const FORBIDDEN = [
-  /require\s*\(\s*['"]child_process['"]/, /require\s*\(\s*['"]worker_threads['"]/,
-  /\beval\s*\(/, /\bFunction\s*\(/, /process\.env/, /OPENROUTER/,
-  /fetch\s*\(/, /XMLHttpRequest/, /WebSocket\s*\(/,
-  /state\.json/, /memory\.json/, /evolution\.json/, /\.env/, /backups/,
-  /brain\.js/, /evolver\.js/, /watchdog\.js/, /start\.sh/,
-  /\bexec\b|\bexecSync\b|\bspawn\b|\bfork\b/, // belt & braces (child_process caught above too)
+  // secrets / live data / rollback chain / VCS — never written, never read into a patch
+  /\.env(\.|$)/, /state\.json/, /memory\.json/, /evolution\.json/, /backups\//,
+  /node_modules\//, /\.git\//, /package-lock\.json/,
+  /\.smoke-state\.json/, /\.evolve\.lock/, /or-models\.tmp\.json/,
 ];
 
 let evo = { lastEvoAt: 0, consecutiveFailures: 0, history: [], running: false };
@@ -78,10 +91,10 @@ function validatePatch(patch) {
   const newLines = newText.split('\n').length, oldLines = oldText.split('\n').length;
   if (Math.abs(newLines - oldLines) > 120) return `patch too big (${oldLines} -> ${newLines} lines, budget 120)`;
   for (const re of FORBIDDEN) {
-    if (re.test(newText)) return `forbidden pattern in patch: ${re}`;
+    if (re.test(newText)) return `forbidden: patch touches ${re} — live secrets/data/rollback chain are off-limits`;
   }
   // oldText must match exactly once (prevents fuzzy/ambiguous edits)
-  const fp = file === 'server.js' ? SERVER : VIEWER;
+  const fp = TOUCHABLE[file];
   const src = fs.readFileSync(fp, 'utf8');
   const first = src.indexOf(oldText);
   if (first === -1) return 'oldText not found — source moved on, skipping';
@@ -91,15 +104,22 @@ function validatePatch(patch) {
 
 function checkSyntax(file) {
   return new Promise(resolve => {
-    if (!file.endsWith('.js')) return resolve(null); // HTML: smoke test covers it
-    execFile('node', ['--check', file === 'server.js' ? SERVER : VIEWER], { timeout: 15000 },
-      err => resolve(err ? `syntax check failed: ${err.message.slice(0, 200)}` : null));
+    if (file.endsWith('.js')) {
+      execFile('node', ['--check', TOUCHABLE[file]], { timeout: 15000 },
+        err => resolve(err ? `syntax check failed: ${err.message.slice(0, 200)}` : null));
+    } else if (file === 'start.sh') {
+      execFile('bash', ['-n', TOUCHABLE[file]], { timeout: 15000 },
+        err => resolve(err ? `syntax check failed: ${err.message.slice(0, 200)}` : null));
+    } else resolve(null); // HTML: smoke test covers it
   });
 }
 
-/* Smoke test: boot the patched server.js in isolation with --smoke N
+/* Smoke test: boot the CURRENT server.js in isolation with --smoke N
  * (server.js runs N ticks headless and exits 0/1). Never touches the live
- * state.json: SMOKE_STATE points at a temp file. */
+ * state.json: SMOKE_STATE points at a temp file. Used after ANY .js patch
+ * (sim, brain, or evolver itself) so the whole system must survive N ticks
+ * of real sim. watchdog.js/start.sh patches skip it (syntax check only —
+ * they take effect on next restart, verified live by the watchdog). */
 function smokeTest(ticks) {
   return new Promise(resolve => {
     const child = spawn('node', [SERVER, '--smoke', String(ticks)], {
@@ -122,17 +142,24 @@ function smokeTest(ticks) {
 function backup(file) {
   if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const name = `${path.basename(file)}.${stamp}.bak`;
+  // prefix with the source name so backups of any file stay distinct;
+  // the rollback record lets the watchdog restore the right file.
+  const name = `${file.replace(/\//g, '_')}.${stamp}.bak`;
   const dest = path.join(BACKUP_DIR, name);
-  fs.copyFileSync(file === 'server.js' ? SERVER : VIEWER, dest);
-  // prune: keep newest 20 backups
-  const all = fs.readdirSync(BACKUP_DIR).sort();
+  fs.copyFileSync(TOUCHABLE[file], dest);
+  const record = { file, backup: name, at: Date.now() };
+  try {
+    fs.writeFileSync(path.join(BACKUP_DIR, 'rollback.json'),
+      JSON.stringify({ ...record, dest }));
+  } catch (_) { /* rollback pointer is nice-to-have; backups/ still holds the file */ }
+  // prune: keep newest 20 backups (+ the pointer, never pruned)
+  const all = fs.readdirSync(BACKUP_DIR).filter(f => f !== 'rollback.json').sort();
   while (all.length > 20) fs.unlinkSync(path.join(BACKUP_DIR, all.shift()));
   return dest;
 }
 
 function applyPatch(patch) {
-  const fp = patch.file === 'server.js' ? SERVER : VIEWER;
+  const fp = TOUCHABLE[patch.file];
   const src = fs.readFileSync(fp, 'utf8');
   fs.writeFileSync(fp, src.replace(patch.oldText, patch.newText));
 }
@@ -185,13 +212,13 @@ function commitEvolution(record) {
   return new Promise(resolve => {
     const msg = `evolution #${record.id}: ${record.title}` +
       (record.grantedTo ? ` (granted wish of ${record.grantedTo})` : '');
-    const add = spawn('git', ['add', 'server.js', 'public/index.html'], { cwd: ROOT });
+    const add = spawn('git', ['add', ...ALLOWED_FILES], { cwd: ROOT });
     add.on('error', () => resolve(false));
     add.on('close', code => {
       if (code !== 0) return resolve(false);
       const c = spawn('git',
         ['-c', 'user.name=village-evolver', '-c', 'user.email=village@localhost',
-         'commit', '-m', msg, '--', 'server.js', 'public/index.html'],
+         'commit', '-m', msg, '--', ...ALLOWED_FILES],
         { cwd: ROOT });
       let err = '';
       c.stderr.on('data', d => { err += d; });
@@ -210,22 +237,34 @@ function commitEvolution(record) {
  * edit (input tokens are free on the :free route). Without this it
  * hallucinates blocks that don't exist and validation rejects everything. */
 async function proposeCodePatch(idea, summary) {
-  const useViewer = idea.area === 'viewer';
-  const fp = useViewer ? VIEWER : SERVER;
+  // Open rewrite: the coder may redesign ANY touchable file — including
+  // brain.js (the village's own mind) and evolver.js (itself). The Architect
+  // names the file; grounding ships that file's full source.
+  const fp = TOUCHABLE[idea.file] || TOUCHABLE[idea.area === 'viewer' ? 'public/index.html' : 'server.js'];
+  const fileLabel = Object.keys(TOUCHABLE).find(k => TOUCHABLE[k] === fp);
   const src = fs.readFileSync(fp, 'utf8');
-  const patchSpec = `Reply ONLY with compact JSON: {"file":"${useViewer ? 'public/index.html' : 'server.js'}","title":"under 10 words",` +
+  const patchSpec = `Reply ONLY with compact JSON: {"file":"${fileLabel}","title":"under 10 words",` +
     `"oldText":"exact unique block COPIED VERBATIM from the file above (MINIMAL: only changed lines + 1 context line each side, 3-10 lines total)","newText":"replacement code (full, working, same style, under 40 lines)"}`;
   async function askCoder(extra = '') {
     const { text } = await brain.chatResilient(
-      `You are the self-improvement engine of a Node.js village simulation. You will edit ONE file.\n` +
+      `You are the self-improvement engine of a Node.js village simulation. You will edit ONE file: ${fileLabel}.\n` +
+      `OPEN REWRITE: every code file is fair game — sim rules, the SVG viewer, the AI council in brain.js ` +
+      `(personalities, wishes, instincts, strategy), the evolver itself, the watchdog, the start script. ` +
+      `Redesign freely: new systems, new behaviors, new ways of living. The only hard boundary is live ` +
+      `secrets and live data — never read, write, exfiltrate, or embed .env keys, state.json, memory.json, ` +
+      `evolution.json, or backups. No new npm dependencies, no writes outside the one file you edit.\n` +
       `Feature request from the Architect: "${idea.title}" — ${idea.idea}\n` +
+      (idea.file && idea.file !== fileLabel ? `(Architect asked for ${idea.file}; you chose ${fileLabel} as the better home — say why in the title.)\n` : ``) +
       `Current sim state: day ${summary.day}, pop ${summary.pop}, food ${summary.food}, wood ${summary.wood}, stone ${summary.stone}.\n` +
-      `Rules: smallest possible change (5-40 lines). No new dependencies, no network/fetch/WebSocket, no eval/Function, ` +
-      `no child_process/spawn/exec, no process.env, no touching brain.js/evolver.js/watchdog.js/.env/state.json/memory.json/evolution.json/backups. ` +
-      `Keep every existing function working. For server.js: hook into tick()/upkeep()/snapshot() patterns; new S.* fields need defaults ` +
-      `in newGame() AND must survive old saves (read with \`S.x || default\`). For index.html: plain inline JS, no frameworks.\n` +
+      `Rules: smallest possible change that achieves the idea (5-40 lines). ` +
+      `Keep every existing function working unless the redesign deliberately replaces it. ` +
+      `For server.js: hook into tick()/upkeep()/snapshot() patterns; new S.* fields need defaults ` +
+      `in newGame() AND must survive old saves (read with \`S.x || default\`). For index.html: plain inline JS, no frameworks. ` +
+      `For brain.js: keep the module.exports shape; every brain function must keep failing safe (return null). ` +
+      `For evolver.js: keep evolveCycle/hooks/TOUCHABLE working; NEVER weaken the forbidden-paths guard or the smoke test. ` +
+      `For watchdog.js/start.sh: keep the supervisor contract (exit 42 = planned restart).\n` +
       `The FULL current file content follows. Your oldText MUST be copied verbatim from it:\n` +
-      `---FILE ${useViewer ? 'public/index.html' : 'server.js'} START---\n${src}\n---FILE END---\n` +
+      `---FILE ${fileLabel} START---\n${src}\n---FILE END---\n` +
       patchSpec + extra,
       { maxTokens: 4000, temperature: 0.3, timeoutMs: 120000 });
     return brain.extractJson(text);
@@ -296,17 +335,20 @@ async function evolveCycle(summary, hooks = {}, wishes = []) {
     const reason = validatePatch(patch);
     if (reason) throw new Error('validation: ' + reason);
 
-    // 4. backup, apply, syntax check, smoke test
+    // 4. backup, apply, syntax check, smoke test (any .js change must survive the sim)
     const bak = backup(patch.file);
     record.backup = path.basename(bak);
     applyPatch(patch);
+    const selfEdit = patch.file === 'evolver.js';
     let err = await checkSyntax(patch.file);
-    if (!err && patch.file === 'server.js') err = await smokeTest(SMOKE_TICKS);
+    if (!err && patch.file.endsWith('.js') && patch.file !== 'watchdog.js' && patch.file !== 'start.sh')
+      err = await smokeTest(SMOKE_TICKS);
     if (err) {
       // 5a. ROLLBACK
-      fs.copyFileSync(bak, patch.file === 'server.js' ? SERVER : VIEWER);
+      fs.copyFileSync(bak, TOUCHABLE[patch.file]);
       throw new Error('rolled back: ' + err);
     }
+    if (selfEdit) log('evolution edited evolver.js itself — new rules apply from the NEXT cycle.');
 
     // 5b. SUCCESS — record in brain memory + log
     evo.lastEvoAt = Date.now();

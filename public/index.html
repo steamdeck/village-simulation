@@ -61,6 +61,20 @@
     <div class="panel"><h2>They Know 👁</h2><div id="aware" class="s0">…</div></div>
     <div class="panel"><h2>Evolution 🧬</h2><div id="evo" style="font-size:13px">…</div></div>
     <div class="panel"><h2>Wishes 💭</h2><div id="wishes" style="font-size:13px">…</div></div>
+    <div class="panel"><h2>Diaries 📖</h2><div id="diaries" style="font-size:13px">…</div></div>
+    <div class="panel"><h2>Diary Index 📚</h2>
+      <input id="diaryq" maxlength="80" placeholder="search words, names, kinds…" style="width:100%;background:#0b0e12;border:1px solid #2a3340;color:#e8e8e8;border-radius:4px;padding:4px 6px;margin-bottom:6px">
+      <div style="font-size:12px;margin-bottom:6px">
+        <label style="color:#8a9aad"><input type="checkbox" id="dfliving" checked> living</label>
+        <label style="color:#8a9aad;margin-left:8px"><input type="checkbox" id="dfdead" checked> remembered</label>
+        <select id="dfsort" style="margin-left:8px;background:#0b0e12;border:1px solid #2a3340;color:#e8e8e8;border-radius:4px;padding:2px 4px">
+          <option value="recent">recent first</option>
+          <option value="name">by name</option>
+          <option value="most">most written</option>
+        </select>
+      </div>
+      <div id="diaryindex" style="font-size:13px;max-height:420px;overflow-y:auto">…</div>
+    </div>
     <div class="panel"><h2>People</h2><div id="people"></div></div>
     <div class="panel"><h2>Talk to them 💬</h2>
       <div style="font-size:12px;color:#8a9aad;margin-bottom:4px">Ask anything — whoever you clicked answers. Otherwise, someone steps forward.</div>
@@ -473,11 +487,14 @@ function renderPeople(s) {
   for (const v of list) {
     const d = document.createElement('div');
     if (v.id === selId) d.className = 'sel';
+    const nD = (v.diary || []).length;
     d.innerHTML = `<b>${esc(v.name)}</b> ${v.baby ? '(baby)' : 'age ' + v.age} · hp ${v.hp}` +
       (v.weapon ? ` · <span class="w">${esc(v.weapon)}</span>` : '') +
-      (v.trait ? ` · <span class="trait">${esc(v.trait)}</span>` : '') + `<br>↳ ${esc(v.task)}` +
-      (v.wont ? `<br><span style="color:#c8e6c9">💭 wants: ${esc(v.wont)}</span> <span style="color:#8a9aad">(${esc(v.mood || 'calm')})</span>` : '');
-    d.onclick = () => { selId = selId === v.id ? null : v.id; renderPeople(lastSnap); draw(lastSnap); };
+      (v.trait ? ` · <span class="trait">${esc(v.trait)}</span>` : '') +
+      (nD ? ` · <span title="${nD} diar${nD === 1 ? 'y entry' : 'y entries'}">📖${nD}</span>` : '') + `<br>↳ ${esc(v.task)}` +
+      (v.wont ? `<br><span style="color:#c8e6c9">💭 wants: ${esc(v.wont)}</span> <span style="color:#8a9aad">(${esc(v.mood || 'calm')})</span>` : '') +
+      ((v.diary || []).length ? `<br><span style="color:#e6d6a8">📖 “${esc(v.diary[v.diary.length - 1].text)}”</span> <span style="color:#8a9aad">(day ${v.diary[v.diary.length - 1].day})</span>` : '');
+    d.onclick = () => { selId = selId === v.id ? null : v.id; renderPeople(lastSnap); renderDiaries(lastSnap); renderDiaryIndex(lastSnap); draw(lastSnap); };
     peopleEl.appendChild(d);
   }
 }
@@ -526,7 +543,133 @@ function renderAware(s) {
   };
 }
 
-function onSnap(s) { lastSnap = s; draw(s); renderHUD(s); renderPeople(s); renderAware(s); renderWishes(s); }
+function renderDiaries(s) {
+  const dEl = document.getElementById('diaries');
+  if (!dEl) return;
+  // Selected villager: their full diary (newest first). Otherwise: the most
+  // recent voices across the whole village — whoever wrote last, whatever
+  // kind of being they are — then the dead, who stay read.
+  // (Full index with search lives in the Diary Index panel below.)
+  const sel = selId != null && (s.villagers || []).find(v => v.id === selId);
+  if (sel) {
+    const entries = (sel.diary || []).slice().reverse();
+    dEl.innerHTML = `<div><b>${esc(sel.name)}'s diary</b> <span style="color:#8a9aad">(${entries.length || 'no'} entr${entries.length === 1 ? 'y' : 'ies'} yet)</span></div>` +
+      (entries.length ? entries.map(d =>
+        `<div><span style="color:#8a9aad">day ${d.day}</span> — “${esc(d.text)}”</div>`
+      ).join('') : `<div><span style="color:#8a9aad">They haven't written anything. Click someone else, or wait for evening.</span></div>`);
+    return;
+  }
+  const feed = (s.diaries || []).slice().reverse();
+  const dead = (s.memorial || []).slice().reverse();
+  let html = '';
+  if (!feed.length && !dead.length) { dEl.innerHTML = `<span style="color:#8a9aad">No one has written yet. In the evenings, the living put words to the day. The full index is below.</span>`; return; }
+  if (feed.length) html += feed.slice(0, 3).map(d =>
+    `<div>📖 <b>${esc(d.writer)}</b> <span style="color:#8a9aad">(${esc(d.kind)}, day ${d.day})</span><br>“${esc(d.text)}”</div>`
+  ).join('');
+  if (dead.length) html += dead.slice(0, 2).map(d =>
+    `<div>🕯️ <b>${esc(d.writer)}</b> <span style="color:#8a9aad">(${esc(d.kind)}, days ${d.fromDay}–${d.toDay})</span><br>` +
+    (d.entries || []).slice(-1).map(e => `“${esc(e.text)}”`).join('') + `</div>`
+  ).join('');
+  html += `<div style="color:#8a9aad;font-size:12px">Latest voices — read everyone in the Diary Index below.</div>`;
+  dEl.innerHTML = html;
+}
+
+/* ----- Diary Index: every writer, living + remembered, searchable -----
+ * Built fresh from each snapshot (no extra requests): villagers carry up to
+ * 6 entries, pets/monsters 2, wild 1, memorial up to 6. Search matches names,
+ * kinds, and entry text. Writers collapse/expand; the dead show cause + days. */
+let diaryOpen = new Set(); // writer-keys expanded by the viewer (survives ticks)
+let diarySel = null;       // selected villager id from the index (mirrors selId)
+function diaryWriters(s) {
+  // key is stable per being: villagers/pets by name, others by kind+position;
+  // the dead by memorial order (they never move).
+  const out = [];
+  for (const v of (s.villagers || [])) {
+    const n = (v.diary || []).length;
+    if (!n) continue;
+    out.push({ key: 'v:' + v.name, writer: v.name, kind: 'villager', id: v.id,
+      living: true, entries: v.diary, lastDay: v.diary[v.diary.length - 1].day,
+      sub: [v.trait, v.weapon, v.task].filter(Boolean).join(' · ') || null });
+  }
+  for (const p of (s.petList || [])) {
+    const n = (p.diary || []).length;
+    if (!n) continue;
+    out.push({ key: 'p:' + p.name, writer: p.name, kind: 'pet', living: true,
+      entries: p.diary, lastDay: p.diary[p.diary.length - 1].day, sub: p.kind + (p.tamedMonster ? ' · tamed monster' : '') });
+  }
+  (s.monsterList || []).forEach((m, i) => {
+    const n = (m.diary || []).length;
+    if (!n) return;
+    out.push({ key: 'm:' + m.kind + ':' + i, writer: 'a ' + m.kind, kind: 'monster', living: true,
+      entries: m.diary, lastDay: m.diary[m.diary.length - 1].day, sub: 'hp ' + m.hp });
+  });
+  (s.wild || []).forEach((a, i) => {
+    const n = (a.diary || []).length;
+    if (!n) return;
+    out.push({ key: 'w:' + a.kind + ':' + i, writer: 'a wild ' + a.kind, kind: 'wild', living: true,
+      entries: a.diary, lastDay: a.diary[a.diary.length - 1].day, sub: null });
+  });
+  (s.memorial || []).forEach((d, i) => {
+    out.push({ key: 'd:' + i + ':' + d.writer, writer: d.writer, kind: d.kind, living: false,
+      entries: d.entries || [], lastDay: d.toDay, sub: `days ${d.fromDay}–${d.toDay} · ${d.cause}` });
+  });
+  return out;
+}
+function renderDiaryIndex(s) {
+  const idxEl = document.getElementById('diaryindex');
+  if (!idxEl) return;
+  const qEl = document.getElementById('diaryq');
+  const q = ((qEl && qEl.value) || '').trim().toLowerCase();
+  const showLiving = !document.getElementById('dfliving') || document.getElementById('dfliving').checked;
+  const showDead = !document.getElementById('dfdead') || document.getElementById('dfdead').checked;
+  const sort = (document.getElementById('dfsort') && document.getElementById('dfsort').value) || 'recent';
+  let writers = diaryWriters(s).filter(w => (w.living ? showLiving : showDead));
+  if (q) writers = writers.filter(w =>
+    w.writer.toLowerCase().includes(q) || w.kind.includes(q) ||
+    (w.entries || []).some(e => (e.text || '').toLowerCase().includes(q)));
+  if (sort === 'name') writers.sort((a, b) => a.writer.localeCompare(b.writer));
+  else if (sort === 'most') writers.sort((a, b) => (b.entries.length - a.entries.length) || (b.lastDay - a.lastDay));
+  else writers.sort((a, b) => b.lastDay - a.lastDay);
+  const living = writers.filter(w => w.living).length, dead = writers.filter(w => !w.living).length;
+  if (!writers.length) {
+    idxEl.innerHTML = `<span style="color:#8a9aad">${q ? 'Nothing matches — try another word.' : 'No diaries yet. In the evenings, the living put words to the day.'}</span>`;
+    return;
+  }
+  idxEl.innerHTML =
+    `<div style="color:#8a9aad;font-size:12px;margin-bottom:4px">${writers.length} writer${writers.length === 1 ? '' : 's'}` +
+    (q ? ` matching “${esc(q)}”` : ` (${living} living · ${dead} remembered)`) + `</div>` +
+    writers.map(w => {
+      const open = diaryOpen.has(w.key);
+      const n = w.entries.length;
+      return `<div style="border-bottom:1px dotted #2a3340;padding:3px 0">` +
+        `<div class="diaryhead" data-key="${esc(w.key)}" data-id="${w.id != null ? w.id : ''}" style="cursor:pointer">` +
+        `${open ? '▾' : '▸'} ${w.living ? '📖' : '🕯️'} <b>${esc(w.writer)}</b> ` +
+        `<span style="color:#8a9aad">(${esc(w.kind)} · ${n} entr${n === 1 ? 'y' : 'ies'} · day ${w.lastDay})</span>` +
+        (w.sub ? `<br><span style="color:#8a9aad;font-size:12px;margin-left:18px">${esc(w.sub)}</span>` : '') +
+        `</div>` +
+        (open ? `<div style="margin:2px 0 2px 18px">` +
+          w.entries.slice().reverse().map(e =>
+            `<div><span style="color:#8a9aad">day ${e.day}</span> — “${esc(e.text)}”</div>`
+          ).join('') + `</div>` : '') +
+        `</div>`;
+    }).join('');
+  idxEl.querySelectorAll('.diaryhead').forEach(h => {
+    h.onclick = () => {
+      const k = h.getAttribute('data-key');
+      diaryOpen.has(k) ? diaryOpen.delete(k) : diaryOpen.add(k);
+      const id = h.getAttribute('data-id');
+      if (id) { selId = (selId === +id) ? null : +id; renderPeople(lastSnap); draw(lastSnap); }
+      renderDiaryIndex(lastSnap); renderDiaries(lastSnap);
+    };
+  });
+}
+function onSnap(s) { lastSnap = s; draw(s); renderHUD(s); renderPeople(s); renderAware(s); renderWishes(s); renderDiaries(s); renderDiaryIndex(s); }
+
+// Diary index controls re-render on typing/toggling without waiting for a tick.
+for (const id of ['diaryq', 'dfliving', 'dfdead', 'dfsort']) {
+  const c = document.getElementById(id);
+  if (c) c.addEventListener(id === 'diaryq' ? 'input' : 'change', () => lastSnap && renderDiaryIndex(lastSnap));
+}
 
 let ws = null;
 function heartbeat() { // 👁 tell the sim we're still watching (and who we're looking at)

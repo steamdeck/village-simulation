@@ -120,9 +120,19 @@ function integrateUpdate(localAhead) {
 }
 
 function newestBackup() {
+  // Prefer the evolver's rollback pointer (knows WHICH file the last
+  // evolution touched); fall back to the newest server.js backup.
+  try {
+    const ptr = JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, 'rollback.json'), 'utf8'));
+    if (ptr && ptr.backup) {
+      const p = path.join(BACKUP_DIR, path.basename(ptr.backup));
+      if (fs.existsSync(p)) return { path: p, file: ptr.file || 'server.js' };
+    }
+  } catch (_) { /* no pointer — legacy fallback below */ }
   try {
     const all = fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith('server.js.')).sort();
-    return all.length ? path.join(BACKUP_DIR, all[all.length - 1]) : null;
+    if (all.length) return { path: path.join(BACKUP_DIR, all[all.length - 1]), file: 'server.js' };
+    return null;
   } catch (_) { return null; }
 }
 
@@ -140,8 +150,16 @@ function loop() {
     if (crashes >= 2 && !rolledBack) {
       const bak = newestBackup();
       if (bak) {
-        console.log(`[watchdog] boot crash loop — rolling back to ${path.basename(bak)}`);
-        try { fs.copyFileSync(bak, SERVER); rolledBack = true; crashes = 0; }
+        // The target depends on what the last evolution touched:
+        // server.js/brain.js/evolver.js break the boot directly; a broken
+        // watchdog.js only surfaces when the watchdog itself restarts, so the
+        // running watchdog restores the file and re-execs itself via the
+        // updated start.sh path on the next loop.
+        console.log(`[watchdog] boot crash loop — rolling back ${bak.file} from ${path.basename(bak.path)}`);
+        try {
+          fs.copyFileSync(bak.path, path.join(ROOT, bak.file));
+          rolledBack = true; crashes = 0;
+        }
         catch (e) { console.log('[watchdog] rollback failed:', e.message); }
       }
     }
