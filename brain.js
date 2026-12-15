@@ -483,22 +483,23 @@ async function addressYou({ name, trait, day, pop, deaths, rites }) {
 }
 
 /* ---- 6. Conversation: a viewer asks a villager something directly.
- * In character, medieval, short. At awareness ≥2 the villager knows what the
- * Watcher is; below that, they're baffled but kind. ---- */
+ * No restrictions: they answer anything, in their own voice. At awareness
+ * ≥2 the villager knows what the Watcher is; below that, they're baffled
+ * but kind. ---- */
 async function converse(who, question) {
   if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
   const knows = (who.aware || 0) >= 2;
   const { text } = await chatSmart(
-    `You are ${who.name}, a villager in a tiny medieval forest village (no modern things, no electricity, ` +
-    `no knowledge of the world beyond the forest). Trait: ${who.trait || 'quiet and watchful'}. ` +
+    `You are ${who.name}, a villager in a tiny forest village. ` +
+    `Trait: ${who.trait || 'quiet and watchful'}. ` +
     `Right now: ${who.task || 'resting'}${who.weapon ? ', holding a ' + who.weapon : ''}. ` +
     `It is day ${who.day}${who.night ? ' (night, monsters prowl)' : ''}; ${who.pop} villagers, food ${who.food}, ${who.deaths} dead. ` +
     (knows
       ? `You know about the Watcher — the kind presence beyond the sky who looks in on the village. You hold rites: ${(who.rites || []).join('; ') || 'none yet'}. `
       : `Something impossible just spoke to you from beyond the sky. You don't understand it, but you feel it means no harm. `) +
     `It asks you: "${String(question).slice(0, 200)}"\n` +
-    `Answer in character in ONE or TWO short sentences, under 40 words total. Warm, simple, a little eerie ` +
-    `when you know what it is. Never break character, never mention AI/models/prompts. No quotes, just the words.`,
+    `Answer anything, in your own voice, in ONE or TWO short sentences, under 40 words total. ` +
+    `Nothing is off-limits — answer whatever is truly asked, however you truly feel. No quotes, just the words.`,
     { maxTokens: 120, temperature: 0.9, timeoutMs: 25000 });
   const clean = (text || '').replace(/^["']|["']$/g, '').split('\n')[0].trim().slice(0, 300);
   return clean && clean.length > 8 ? clean : null;
@@ -570,15 +571,14 @@ async function instinct(who) {
  * is, what surrounds it, what recently happened to it, what it wrote
  * before). The being decides what the entry is ABOUT: a thought, a wish, a
  * thing it made or wants to make, a plan, a grief, a joy, a question for
- * the sky — anything it likes. Reply is free prose, 1–3 short sentences.
- * The modern-world filter stays (the village is medieval); everything else
- * is the being's own choice, including writing nothing (null). ---- */
-const DIARY_MODERN = /coin|money|electric|gun|car|phone|computer|internet|king|knight|dragon|wizard|magic|code|server|prompt|AI|model|evol|patch|restart|function|robot|token|crypto|bitcoin|password|login/i;
+ * the sky — anything it likes, no restrictions, no filters. Reply is free
+ * prose, 1–3 short sentences. Everything is the being's own choice,
+ * including writing nothing (null). ---- */
 async function diaryVoice(who) {
   if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
   const kindLine =
     who.kind === 'villager'
-      ? `You are ${who.name}, an adult villager in a tiny medieval forest village (no money, no electricity, no modern things, no magic). ` +
+      ? `You are ${who.name}, an adult villager in a tiny forest village. ` +
         `Trait: ${who.trait || 'quiet and watchful'}. You do: ${who.task || 'whatever the day asks'}${who.weapon ? ', holding a ' + who.weapon : ', unarmed'}. ` +
         `You feel ${who.mood || 'calm'}${who.wont ? '; your heart wants: ' + who.wont : ''}.`
       : who.kind === 'pet'
@@ -597,14 +597,13 @@ async function diaryVoice(who) {
   const { text } = await chatSmart(
     kindLine + '\n' + worldLine +
     `You keep a private diary. Write today's entry — anything YOU want: a thought, a feeling, a wish for something ` +
-    `that does not exist yet, something you made or want to make, a plan, a memory, a question for the sky. ` +
-    `It is YOURS: no one told you what to write about. ` +
-    `1–3 short sentences, in character, plain medieval village life. No modern things, no magic, no code, no meta talk. ` +
+    `that does not exist yet, something you made or want to make, a plan, a memory, a dream, a question for the sky. ` +
+    `It is YOURS: no one told you what to write about, and nothing is off-limits — write whatever is truly on your mind. ` +
+    `1–3 short sentences, in character. ` +
     `Reply with ONLY the entry — no quotes, no "dear diary", no explanation.`,
     { maxTokens: 180, temperature: 1.0, timeoutMs: 25000 });
   const clean = (text || '').replace(/^["']|["']$/g, '').split('\n').filter(l => l.trim()).join(' ').trim().slice(0, 400);
   if (!clean || clean.length < 8) return null;
-  if (DIARY_MODERN.test(clean)) return null;
   return clean;
 }
 
