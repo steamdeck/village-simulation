@@ -13,12 +13,16 @@
   header h1 { font-size: 18px; margin: 0; }
   #hud { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; }
   #hud b { color: #ffd97a; }
-  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 10px; padding: 10px; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  /* Desktop: map + talk | the living | spirits + log. Narrow: one column. */
+  main { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(280px, .85fr) minmax(260px, .8fr);
+         gap: 10px; padding: 10px; align-items: start; }
+  @media (max-width: 1100px) { main { grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); } #col-spirit { grid-column: span 2; } }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } #col-spirit { grid-column: auto; } }
+  .col { display: flex; flex-direction: column; gap: 10px; min-height: 0; min-width: 0; }
+  #col-map { position: sticky; top: 10px; }
   #mapwrap { background: #0b0e12; border: 1px solid #2a3340; border-radius: 8px; overflow: hidden; }
   svg { display: block; width: 100%; height: auto; }
-  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
-  .panel { background: #171d24; border: 1px solid #2a3340; border-radius: 8px; padding: 8px 10px; }
+  .panel { background: #171d24; border: 1px solid #2a3340; border-radius: 8px; padding: 8px 10px; min-width: 0; }
   .panel h2 { font-size: 14px; margin: 0 0 6px; text-transform: uppercase; letter-spacing: .06em; color: #9fb3c8; }
   #people { max-height: 300px; overflow-y: auto; font-size: 13px; }
   #people div { padding: 3px 4px; border-radius: 4px; cursor: pointer; }
@@ -55,12 +59,17 @@
   <div id="hud">connecting…</div>
 </header>
 <main>
-  <div id="mapwrap"><svg id="map" viewBox="0 0 800 500" role="img" aria-label="Village map"></svg></div>
-  <aside>
-    <div class="panel"><h2>Village Spirit 🧠</h2><div id="brain">…</div></div>
-    <div class="panel"><h2>They Know 👁</h2><div id="aware" class="s0">…</div></div>
-    <div class="panel"><h2>Evolution 🧬</h2><div id="evo" style="font-size:13px">…</div></div>
-    <div class="panel"><h2>Wishes 💭</h2><div id="wishes" style="font-size:13px">…</div></div>
+  <div class="col" id="col-map">
+    <div id="mapwrap"><svg id="map" viewBox="0 0 800 500" role="img" aria-label="Village map"></svg></div>
+    <div class="panel"><h2>Talk to them 💬</h2>
+      <div style="font-size:12px;color:#8a9aad;margin-bottom:4px">Ask anything — whoever you clicked answers. Otherwise, someone steps forward.</div>
+      <input id="talkbox" maxlength="200" placeholder="Ask the village…" style="width:70%;background:#0b0e12;border:1px solid #2a3340;color:#e8e8e8;border-radius:4px;padding:4px 6px">
+      <button id="talkbtn" style="background:#2a3340;color:#e8e8e8;border:1px solid #3a4450;border-radius:4px;padding:4px 10px;cursor:pointer">Ask</button>
+      <div id="talkstate" style="font-size:12px;color:#8a9aad;margin-top:3px"></div>
+    </div>
+  </div>
+  <div class="col" id="col-living">
+    <div class="panel"><h2>People</h2><div id="people"></div></div>
     <div class="panel"><h2>Diaries 📖</h2><div id="diaries" style="font-size:13px">…</div></div>
     <div class="panel"><h2>Diary Index 📚</h2>
       <input id="diaryq" maxlength="80" placeholder="search words, names, kinds…" style="width:100%;background:#0b0e12;border:1px solid #2a3340;color:#e8e8e8;border-radius:4px;padding:4px 6px;margin-bottom:6px">
@@ -75,15 +84,14 @@
       </div>
       <div id="diaryindex" style="font-size:13px;max-height:420px;overflow-y:auto">…</div>
     </div>
-    <div class="panel"><h2>People</h2><div id="people"></div></div>
-    <div class="panel"><h2>Talk to them 💬</h2>
-      <div style="font-size:12px;color:#8a9aad;margin-bottom:4px">Ask anything — whoever you clicked answers. Otherwise, someone steps forward.</div>
-      <input id="talkbox" maxlength="200" placeholder="Ask the village…" style="width:70%;background:#0b0e12;border:1px solid #2a3340;color:#e8e8e8;border-radius:4px;padding:4px 6px">
-      <button id="talkbtn" style="background:#2a3340;color:#e8e8e8;border:1px solid #3a4450;border-radius:4px;padding:4px 10px;cursor:pointer">Ask</button>
-      <div id="talkstate" style="font-size:12px;color:#8a9aad;margin-top:3px"></div>
-    </div>
+  </div>
+  <div class="col" id="col-spirit">
+    <div class="panel"><h2>Village Spirit 🧠</h2><div id="brain">…</div></div>
+    <div class="panel"><h2>They Know 👁</h2><div id="aware" class="s0">…</div></div>
+    <div class="panel"><h2>Evolution 🧬</h2><div id="evo" style="font-size:13px">…</div></div>
+    <div class="panel"><h2>Wishes 💭</h2><div id="wishes" style="font-size:13px">…</div></div>
     <div class="panel"><h2>Log</h2><div id="log"></div><div id="status"></div></div>
-  </aside>
+  </div>
 </main>
 <script>
 'use strict';
