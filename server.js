@@ -195,7 +195,7 @@ function stateSummary() {
 }
 
 async function runStrategy() { // ~once per game-day: ask the AI to steer job priorities
-  if ((!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) || strategyInflight) return;
+  if ((!brain.status.enabled && !brain.status.groqEnabled) || strategyInflight) return;
   strategyInflight = true;
   try {
     const res = await brain.strategize(stateSummary());
@@ -488,7 +488,7 @@ function driftDrives(e, dt) { // needs rise with time; satisfaction lowers them 
 }
 function freewillOn() {
   return process.env.FREEWILL !== 'off' &&
-    (brain.status.enabled || brain.status.blEnabled || brain.status.groqEnabled);
+    (brain.status.enabled || brain.status.groqEnabled);
 }
 // The body's vocabulary: every urge the AI (or drives) can produce maps here.
 // Returns { task, move, social } — move is an optional {x,y} wander target,
@@ -1258,7 +1258,7 @@ function handleTalk(ws, m) {
       || pick(S.villagers.filter(v => v.age >= DAY))
       || S.villagers[0];
     if (!to) { ws.send(JSON.stringify({ type: 'talk', ok: false })); return; }
-    if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) {
+    if (!brain.status.enabled && !brain.status.groqEnabled) {
       log(`💬 You ask ${to.name}: “${text}”`);
       log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
       ws.send(JSON.stringify({ type: 'talk', ok: false }));
@@ -1276,15 +1276,13 @@ function handleTalk(ws, m) {
       rites: ((S.presence && S.presence.rites) || []).slice(-3).map(r => r.text),
     }, text).then(words => {
       if (words) log(`💬 ${to.name} answers: “${words}”`);
-      else if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
+      else if (!brain.status.enabled && !brain.status.groqEnabled) log(`💬 ${to.name} opens their mouth, but no voice comes out. (No API key on this server — the brain is off.)`);
       else if ((brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil)
-        && (!brain.status.blEnabled || (brain.status.blPausedUntil && Date.now() < brain.status.blPausedUntil))
         && (!brain.status.groqEnabled || (brain.status.groqPausedUntil && Date.now() < brain.status.groqPausedUntil)))
-        log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (All brains resting — OpenRouter: ${brain.status.quotaReason || 'no credits'}; BazaarLink: ${brain.status.blPauseReason || 'paused'}; Groq: ${brain.status.groqPauseReason || 'paused'}.)`);
-      else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (OpenRouter out of credits — rotating to paid lanes…)`);
-      else if (brain.status.blPausedUntil && Date.now() < brain.status.blPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (BazaarLink lane resting: ${brain.status.blPauseReason || 'paused'}.)`);
+        log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (All brains resting — OpenRouter: ${brain.status.quotaReason || 'no credits'}; Groq: ${brain.status.groqPauseReason || 'paused'}.)`);
+      else if (brain.status.quotaPausedUntil && Date.now() < brain.status.quotaPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (OpenRouter out of credits — Groq carries the brain…)`);
       else if (brain.status.groqPausedUntil && Date.now() < brain.status.groqPausedUntil) log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (Groq lane resting: ${brain.status.groqPauseReason || 'paused'} — back within the hour or at UTC midnight.)`);
-      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (The words didn't come: ${brain.status.lastError || brain.status.blLastError || brain.status.groqLastError || 'AI call failed'}.)`);
+      else log(`💬 ${to.name} stares at you, then goes back to ${to.task}. (The words didn't come: ${brain.status.lastError || brain.status.groqLastError || 'AI call failed'}.)`);
     }).catch(() => {
       log(`💬 ${to.name} stares at you, then goes back to ${to.task}.`);
     });
@@ -1298,7 +1296,7 @@ function snapshot() {
     pop: S.villagers.length, cap: popCap(),
     wood: S.wood, stone: Math.floor(S.stone), food: Math.floor(S.food),
     spare: { ...S.spare }, huts: S.huts, hutPos: S.hutPos,
-    brain: (brain.status.enabled || brain.status.blEnabled || brain.status.groqEnabled) ? {
+    brain: (brain.status.enabled || brain.status.groqEnabled) ? {
       note: S.brainNote, weights: S.brainWeights, day: S.brainDay,
       model: brain.status.strategyModel, ok: brain.status.lastStrategyOk,
       eco: S.eco || null, orders: S.orders || null,
@@ -1306,11 +1304,6 @@ function snapshot() {
       quotaPausedUntil: brain.status.quotaPausedUntil || 0,
       quotaReason: brain.status.quotaReason || null,
       orCooling: (brain.orCoolingShort || (() => []))(),
-      bl: brain.status.blEnabled ? {
-        model: brain.status.blModel, ok: brain.status.blLastOk, calls: brain.status.blCalls,
-        pausedUntil: brain.status.blPausedUntil || 0, reason: brain.status.blPauseReason || null,
-        error: brain.status.blLastError || null,
-      } : null,
       groq: brain.status.groqEnabled ? {
         model: brain.status.groqModel, ok: brain.status.groqLastOk, calls: brain.status.groqCalls,
         pausedUntil: brain.status.groqPausedUntil || 0, reason: brain.status.groqPauseReason || null,
@@ -1580,7 +1573,7 @@ function villageHardship(v) {
 }
 async function gatherWishes() {
   if (process.env.WISHES === 'off') return;
-  if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) return;
+  if (!brain.status.enabled && !brain.status.groqEnabled) return;
   if (brainQuiet()) return; // boot/catch-up hush
   if (S.t - (S.lastWishAt || -WISH_COOLDOWN_TICKS) < WISH_COOLDOWN_TICKS) return;
   S.lastWishAt = S.t;
@@ -1634,7 +1627,7 @@ function captainOrders() {
 }
 
 async function runCouncil() { // ecologist + captain, staggered so failures stay independent
-  if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) return;
+  if (!brain.status.enabled && !brain.status.groqEnabled) return;
   try {
     const eco = await brain.ecologist({
       treesAlive: S.trees.filter(t => t.charges > 0).length, treesTotal: S.trees.length,
@@ -1749,7 +1742,7 @@ function grantCustom(domain, spec) {
 
 let evoTimer = null;
 function scheduleEvolution() {
-  if (!brain.status.enabled && !brain.status.blEnabled && !brain.status.groqEnabled) return;
+  if (!brain.status.enabled && !brain.status.groqEnabled) return;
   clearTimeout(evoTimer);
   const run = () => {
     // skip while night combat is hot — evolve in calmer moments
@@ -1778,7 +1771,7 @@ function scheduleEvolution() {
 }
 
 load();
-if (brain.status.enabled || brain.status.blEnabled || brain.status.groqEnabled) {
+if (brain.status.enabled || brain.status.groqEnabled) {
   runStrategy(); // ~1 call now
   // stagger the rest so a fresh boot doesn't stampede one lane's rate limit:
   // council (2 calls) after 30 s, name pool (up to 4 calls) after 90 s, evolution after 30 min
@@ -1786,7 +1779,7 @@ if (brain.status.enabled || brain.status.blEnabled || brain.status.groqEnabled) 
   setTimeout(refillNames, 90000);
   scheduleEvolution();
 }
-else console.log('No AI keys (OPENROUTER_API_KEY / BAZAARLINK_API_KEY / GROQ_API_KEY) - running on coded rules only.');
+else console.log('No AI keys (OPENROUTER_API_KEY / GROQ_API_KEY) - running on coded rules only.');
 console.log(`Village simulation live: day ${dayNum()}, ${S.villagers.length} villagers.`);
 server.listen(PORT, () => console.log(`Watch at http://localhost:${PORT}`));
 const loop = setInterval(() => { tick(); broadcast(); }, 1000 / TPS);

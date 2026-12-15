@@ -49,17 +49,7 @@ function orModelCooling(m) {
   return true;
 }
 
-/* ---- second provider: BazaarLink (OpenAI-compatible). Optional.
- * Set BAZAARLINK_API_KEY to enable; BRAIN_BL_MODEL picks the model.
- * NOTE: keys with ZDR enabled can ONLY use models with zdr_available=true
- * (no :free/:floor/:nitro/:online/:eco variants, no auto router). The cheapest
- * ZDR route today is deepseek-v4.1-flash-1017 at ~$0.000000015 prompt tokens —
- * roughly a million brain calls per dollar. Full ZDR list: GET /v1/models?zdr=only. */
-const BL_KEY = process.env.BAZAARLINK_API_KEY || '';
-const BL_MODEL = process.env.BRAIN_BL_MODEL || 'deepseek-v4.1-flash-1017';
-const BL_URL = (process.env.BAZAARLINK_BASE_URL || 'https://api.bazaarlink.ai/v1') + '/chat/completions';
-
-/* ---- third provider: Groq (OpenAI-compatible, fast). Optional.
+/* ---- second provider: Groq (OpenAI-compatible, fast). Optional.
  * Set GROQ_API_KEY to enable; BRAIN_GROQ_MODEL picks the model.
  * Free tier ≈ 1000 requests/day. Cheapest reasoning-capable models are
  * openai/gpt-oss-20b and qwen/qwen3.8-27b — but the gpt-oss family spends most
@@ -78,10 +68,6 @@ const status = {
   calls: 0, failures: 0, lastError: null,
   currentNote: null, currentWeights: null,
   quotaPausedUntil: 0, quotaReason: null, // OpenRouter 429 backoff: quiet until this timestamp
-  // BazaarLink lane (independent quota state — one provider's pause never blocks the other)
-  blEnabled: !!BL_KEY, blModel: BL_MODEL,
-  blCalls: 0, blFailures: 0, blLastError: null, blLastOk: false,
-  blPausedUntil: 0, blPauseReason: null,
   // Groq lane (same independence; daily request cap pauses it until next UTC day)
   groqEnabled: !!GROQ_KEY, groqModel: GROQ_MODEL,
   groqCalls: 0, groqFailures: 0, groqLastError: null, groqLastOk: false,
@@ -189,7 +175,7 @@ async function chat(model, userPrompt, { maxTokens = 800, temperature = 0.7, tim
 
 /* Router first, then round-robin rotation across OR_MODELS (skipping cooling
  * ones). Only when the router AND every listed model fail does the lane yield
- * to BazaarLink/Groq via chatSmart. Also used by evolver.js — exported below. */
+ * to Groq via chatSmart. Also used by evolver.js — exported below. */
 async function chatResilient(userPrompt, opts) {
   let text = await chat(STRATEGY_MODEL, userPrompt, { ...opts, trackModel: true });
   if (text) return { text, model: status.strategyModel, via: 'openrouter' };
@@ -212,64 +198,12 @@ async function chatResilient(userPrompt, opts) {
   return { text: null, model: null, via: null };
 }
 
-/* ---- BazaarLink lane: same best-effort contract, fully independent state.
- * Tried AFTER OpenRouter in chatSmart (free first, paid pennies second). ---- */
-function blPaused() {
-  if (!status.blPausedUntil) return false;
-  if (Date.now() >= status.blPausedUntil) {
-    status.blPausedUntil = 0; status.blPauseReason = null;
-    return false;
-  }
-  return true;
-}
-
-async function chatBL(userPrompt, { maxTokens = 800, temperature = 0.7, timeoutMs = 25000 } = {}) {
-  if (!BL_KEY) return null;
-  if (blPaused()) return null;
-  status.blCalls++;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(BL_URL, {
-      method: 'POST', signal: ctrl.signal,
-      headers: { 'Authorization': 'Bearer ' + BL_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: BL_MODEL, max_tokens: maxTokens, temperature, messages: [{ role: 'user', content: userPrompt }] }),
-    });
-    if (res.status === 429 || res.status === 402 || res.status === 503) {
-      // quota/credits/routes down: pause the BL lane only, recheck in 1 h.
-      let hint = '';
-      try { hint = ((await res.json()).error || {}).message || ''; } catch (_) { /* generic */ }
-      status.blPausedUntil = Date.now() + 3600000;
-      status.blPauseReason = String(hint).slice(0, 120) || ('HTTP ' + res.status + ' — lane resting');
-      status.blFailures++;
-      status.blLastError = res.status + ' — lane resting 1h';
-      status.blLastOk = false;
-      return null;
-    }
-    const j = await res.json();
-    if (j.error) throw new Error((j.error.code ? j.error.code + ' ' : '') + (j.error.message || 'unknown').slice(0, 120));
-    const text = (((j.choices || [])[0] || {}).message || {}).content || '';
-    if (!text.trim()) throw new Error('empty response' + (j.model ? ' from ' + j.model : ''));
-    status.blLastOk = true; status.blLastError = null;
-    return text.trim();
-  } catch (e) {
-    status.blFailures++;
-    status.blLastError = String(e.message || e).slice(0, 120);
-    status.blLastOk = false;
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/* Smart entry: OpenRouter free lane first, BazaarLink paid-pennies lane second,
- * Groq fast lane third (1000 req/day free tier). Every brain function should
+/* Smart entry: OpenRouter free lane first, Groq fast lane second
+ * (1000 req/day free tier). Every brain function should
  * call this instead of chatResilient directly. */
 async function chatSmart(userPrompt, opts) {
   const r = await chatResilient(userPrompt, opts);
   if (r.text) return r;
-  const blText = await chatBL(userPrompt, opts);
-  if (blText) return { text: blText, model: BL_MODEL, via: 'bazaarlink' };
   const groqText = await chatGroq(userPrompt, opts);
   if (groqText) return { text: groqText, model: GROQ_MODEL, via: 'groq' };
   return { text: null, model: null, via: null };
@@ -381,7 +315,7 @@ function defaultWeights() {
 
 /* ---- 1. Strategist: called ~once per game-day (or on demand). ---- */
 async function strategize(summary) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const t0 = Date.now();
   const prompt =
     `You are the guiding spirit (Mayor) of a tiny village simulation. Reply with ONLY compact JSON, no other text.\n` +
@@ -418,7 +352,7 @@ const FALLBACK_TRAITS = ['cheerful and humming while working', 'quiet and watchf
   'gruff but dependable', 'curious about every animal', 'brave to the point of foolishness', 'gentle-handed with tools'];
 
 async function personality() {
-  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || Math.random() < 0.5) return pickFallbackTrait();
+  if ((!status.enabled && !status.groqEnabled) || Math.random() < 0.5) return pickFallbackTrait();
   const { text } = await chatSmart(
     'Give one villager in a tiny medieval forest village (no money, no electricity, no modern things) a personality: 3-6 words, no name, no quotes, just the trait. Example: "brave, sings while chopping".',
     { maxTokens: 60, temperature: 0.9, timeoutMs: 15000 });
@@ -440,7 +374,7 @@ function validName(s) {
 }
 
 async function brainName(kind, takenCount) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const { text } = await chatSmart(
     `Name a newborn ${kind === 'pet' ? 'pet animal' : 'baby villager'} in a cozy medieval village sim. ` +
     `Reply with ONLY the name (1 word, fantasy but pronounceable). ${takenCount} names are already taken, so make it unusual.`,
@@ -450,7 +384,7 @@ async function brainName(kind, takenCount) {
 
 /* ---- 4. Flavor: one-line garnish appended to log events. ---- */
 async function flavor(kind, ctx) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const prompts = {
     birth: `A baby named ${ctx} was just born in a tiny village sim. Write one warm 10-word line celebrating it. No quotes.`,
     kill: `${ctx} just slew a night monster defending a tiny village. Write one heroic 10-word line. No quotes.`,
@@ -469,7 +403,7 @@ async function flavor(kind, ctx) {
 /* ---- 5. The Addressing: when awareness reaches stage 4, one villager speaks
  * directly to the watcher. Short, eerie, warm — never breaking the world. ---- */
 async function addressYou({ name, trait, day, pop, deaths, rites }) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const { text } = await chatSmart(
     `You are ${name}, a villager in a tiny medieval forest village (no modern things). ` +
     `Trait: ${trait || 'quiet and watchful'}. It is day ${day}; ${pop} villagers remain; ${deaths} have died. ` +
@@ -487,7 +421,7 @@ async function addressYou({ name, trait, day, pop, deaths, rites }) {
  * ≥2 the villager knows what the Watcher is; below that, they're baffled
  * but kind. ---- */
 async function converse(who, question) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const knows = (who.aware || 0) >= 2;
   const { text } = await chatSmart(
     `You are ${who.name}, a villager in a tiny forest village. ` +
@@ -510,7 +444,7 @@ async function converse(who, question) {
  * evolver grants it in code. Villagers wish for world-things (walls, wells);
  * they never know they are code. Reply ONLY compact JSON. ---- */
 async function wishVoice(who) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const kindLine =
     who.kind === 'villager'
       ? `You are ${who.name}, an adult villager in a tiny medieval forest village (no money, no electricity, no modern things, no magic). ` +
@@ -547,7 +481,7 @@ async function wishVoice(who) {
  * the being speaks its true urge aloud (log line) — which may become a wish.
  * Reply ONLY compact JSON. ---- */
 async function instinct(who) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const { text } = await chatSmart(
     `You are ${who.name}, ${who.desc}. ` +
     `Right now: ${who.situation}. ` +
@@ -575,7 +509,7 @@ async function instinct(who) {
  * prose, 1–3 short sentences. Everything is the being's own choice,
  * including writing nothing (null). ---- */
 async function diaryVoice(who) {
-  if (!status.enabled && !status.blEnabled && !status.groqEnabled) return null;
+  if (!status.enabled && !status.groqEnabled) return null;
   const kindLine =
     who.kind === 'villager'
       ? `You are ${who.name}, an adult villager in a tiny forest village. ` +
@@ -613,7 +547,7 @@ async function diaryVoice(who) {
 const COUNCIL = { ecologist: true, captain: true, architect: true };
 
 async function ecologist(summary) { // watches forests, herds, quarries
-  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || !COUNCIL.ecologist) return null;
+  if ((!status.enabled && !status.groqEnabled) || !COUNCIL.ecologist) return null;
   const { text } = await chatSmart(
     `You are the Ecologist spirit of a village sim. Reply ONLY compact JSON.\n` +
     `Trees alive ${summary.treesAlive}/${summary.treesTotal}, rocks ${summary.rocksAlive}/${summary.rocksTotal}, ` +
@@ -632,7 +566,7 @@ async function ecologist(summary) { // watches forests, herds, quarries
 }
 
 async function captain(summary) { // night defense: who fights, who hides
-  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || !COUNCIL.captain) return null;
+  if ((!status.enabled && !status.groqEnabled) || !COUNCIL.captain) return null;
   const { text } = await chatSmart(
     `You are the Captain of the night guard in a village sim. Reply ONLY compact JSON.\n` +
     `Night ${summary.night ? 'YES' : 'no'}, monsters near camp ${summary.monsters}, ` +
@@ -653,7 +587,7 @@ async function captain(summary) { // night defense: who fights, who hides
 }
 
 async function architect(summary, evoHistory, wishes) { // proposes NEW features for the evolver
-  if ((!status.enabled && !status.blEnabled && !status.groqEnabled) || !COUNCIL.architect) return null;
+  if ((!status.enabled && !status.groqEnabled) || !COUNCIL.architect) return null;
   const recent = (evoHistory || []).slice(-5).map(e => `- #${e.id} ${e.title} (${e.status})`).join('\n') || 'none yet';
   const wishBlock = (wishes && wishes.length)
     ? `Wishes from the living (a villager, pet or monster spoke these in their own voice; ` +
@@ -841,6 +775,6 @@ function orCoolingShort() {
 
 module.exports = {
   status, strategize, personality, brainName, flavor, defaultWeights,
-  memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatBL, chatGroq, chatSmart, COUNCIL,
+  memory, remember, lessonText, ecologist, captain, architect, extractJson, chatResilient, chatGroq, chatSmart, COUNCIL,
   addressYou, converse, wishVoice, instinct, diaryVoice, orCoolingShort, OR_MODELS,
 };
